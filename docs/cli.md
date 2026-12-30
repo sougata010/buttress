@@ -45,7 +45,10 @@ buttress init --force
 ```
 
 ### `buttress configure`
-Interactive terminal wizard configuring source roots, exclusion globs, strictness flags, and starter contracts.
+Inspect configuration sections (`modules`, `policies`, `contracts`, `layers`, `interfaces`, `forbidden`, `dimensions`) and run section-aware interactive editing in a terminal:
+- Editable interactively: `modules`/`policies`, `layers` (1D contracts; sibling groups written as `a | b`), and `interfaces`.
+- Display-only (with guidance to edit directly or use dedicated commands): `contracts`, `forbidden`, and `dimensions`.
+- Pass `--non-interactive` to render the section table without prompts.
 
 ### `buttress config`
 Inspect, validate, export schema, or migrate configuration files:
