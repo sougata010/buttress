@@ -36,6 +36,7 @@ class ImportStatement:
     is_dynamic: bool = False
     is_conditional: bool = False
     raw_statement: str = ""
+    dynamic_package: Optional[str] = None
 
     @property
     def is_relative(self) -> bool:
@@ -63,5 +64,6 @@ class ImportStatement:
             "is_conditional": self.is_conditional,
             "location": self.location.to_dict(),
             "raw_statement": self.raw_statement,
+            "dynamic_package": self.dynamic_package,
         }
 

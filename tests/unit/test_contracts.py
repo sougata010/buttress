@@ -17,7 +17,7 @@ from buttress.domain.finding import Severity
 from buttress.domain.graph import DependencyGraph
 from buttress.domain.import_statement import ImportKind, ImportStatement
 from buttress.domain.module import SourceLocation
-from buttress.domain.policy import ModulePolicy
+from buttress.domain.policy import DeprecatedDependency, ModulePolicy
 
 
 class TestForbiddenContract:
@@ -624,6 +624,82 @@ class TestModulePolicyContract:
         ])
         findings = contract.evaluate(graph).findings
         assert [f.id for f in findings] == ["visibility_breach_pkg.caller_pkg.other"]
+
+    @pytest.mark.parametrize("wildcard", ["*", "**"])
+    @pytest.mark.parametrize("fallback_first", [True, False])
+    def test_source_dependency_policy_specificity(self, wildcard: str, fallback_first: bool) -> None:
+        loc = SourceLocation(Path("app/caller.py"), 1, 0)
+        graph = DependencyGraph.from_import_statements([
+            ImportStatement("app.api", "app.db", loc, ImportKind.DIRECT),
+            ImportStatement("app.api.child", "app.db", loc, ImportKind.DIRECT),
+            ImportStatement("app.api.child", "app.api.helpers", loc, ImportKind.DIRECT),
+            ImportStatement("app.other", "app.db", loc, ImportKind.DIRECT),
+        ])
+        specific = ModulePolicy(path="app.api", depends_on=("app.db",))
+        fallback = ModulePolicy(path=wildcard)
+        policies = [fallback, specific] if fallback_first else [specific, fallback]
+        findings = ModulePolicyContract(policies=policies).evaluate(graph).findings
+        assert [f.id for f in findings] == ["undeclared_dep_app.other_app.db"]
+
+    def test_source_dependency_policy_most_specific_empty_and_prohibited(self) -> None:
+        loc = SourceLocation(Path("app/caller.py"), 1, 0)
+        graph = DependencyGraph.from_import_statements([
+            ImportStatement("app.api.empty", "app.db", loc, ImportKind.DIRECT),
+            ImportStatement("app.api.restricted", "app.db", loc, ImportKind.DIRECT),
+            ImportStatement("app.api.allowed", "app.db", loc, ImportKind.DIRECT),
+            ImportStatement("app.api.allowed", "app.utility", loc, ImportKind.DIRECT),
+            ImportStatement("app.other", "app.db", loc, ImportKind.DIRECT),
+        ])
+        policies = [
+            ModulePolicy(path="*", depends_on=("*",), cannot_depend_on=("app.db",)),
+            ModulePolicy(path="app.api", depends_on=("app.db",)),
+            ModulePolicy(path="app.api.empty"),
+            ModulePolicy(path="app.api.restricted", depends_on=("*",), cannot_depend_on=("app.db",)),
+            ModulePolicy(path="app.utility", is_utility=True),
+        ]
+        findings = ModulePolicyContract(policies=policies).evaluate(graph).findings
+        assert sorted(f.id for f in findings) == [
+            "cannot_depend_app.api.restricted_app.db",
+            "cannot_depend_app.other_app.db",
+            "undeclared_dep_app.api.empty_app.db",
+        ]
+
+    def test_source_dependency_policy_preserves_first_match_ties(self) -> None:
+        loc = SourceLocation(Path("app/caller.py"), 1, 0)
+        graph = DependencyGraph.from_import_statements([
+            ImportStatement("app.api", "app.db", loc, ImportKind.DIRECT),
+            ImportStatement("app.other", "app.db", loc, ImportKind.DIRECT),
+        ])
+        policies = [
+            ModulePolicy(path="**", depends_on=("app.db",)),
+            ModulePolicy(path="*", cannot_depend_on=("app.db",)),
+            ModulePolicy(path="app.api", depends_on=("app.db",)),
+            ModulePolicy(path="app.api", cannot_depend_on=("app.db",)),
+        ]
+        assert ModulePolicyContract(policies=policies).evaluate(graph).findings == ()
+
+    def test_source_dependency_policy_aggregates_deprecation_directives(self) -> None:
+        loc = SourceLocation(Path("app/caller.py"), 1, 0)
+        graph = DependencyGraph.from_import_statements([
+            ImportStatement("app.api", "app.legacy", loc, ImportKind.DIRECT),
+            ImportStatement("app.api.child", "app.api.old", loc, ImportKind.DIRECT),
+            ImportStatement("app.other", "app.legacy", loc, ImportKind.DIRECT),
+        ])
+        warning = DeprecatedDependency(source="app.api", target="app.legacy", reason="Migrate")
+        internal = DeprecatedDependency(source="app.api", target="app.api.old", reason="Internal migration")
+        expired = DeprecatedDependency(source="*", target="app.legacy", remove_by="2000-01-01")
+        policies = [
+            ModulePolicy(path="*", depends_on=("*",), deprecated_dependencies=(warning,)),
+            ModulePolicy(path="**", deprecated_dependencies=(expired, internal, warning)),
+            ModulePolicy(path="app.api", depends_on=("app.legacy",), deprecated_dependencies=(warning,)),
+        ]
+        findings = ModulePolicyContract(policies=policies).evaluate(graph).findings
+        assert sorted((f.id, f.severity.value) for f in findings) == [
+            ("deprecated_dep_app.api.child_app.api.old", Severity.WARNING.value),
+            ("deprecated_dep_app.api_app.legacy", Severity.ERROR.value),
+            ("deprecated_dep_app.api_app.legacy", Severity.WARNING.value),
+            ("deprecated_dep_app.other_app.legacy", Severity.ERROR.value),
+        ]
 
     @pytest.mark.parametrize("wildcard", ["*", "**"])
     def test_wildcard_unchecked_fallback(self, wildcard: str) -> None:

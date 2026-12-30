@@ -230,21 +230,39 @@ class CacheManager:
             session_stack = self._get_thread_session_stores()
             session_stack.append(active_store)
 
-        with stack:
+        caller_error: Optional[BaseException] = None
+        try:
+            with stack:
+                try:
+                    yield
+                except BaseException as exc:
+                    # Pass the caller's exception to the store, so it rolls back.
+                    # Its type alone cannot establish that our cache is corrupt.
+                    caller_error = exc
+                    raise
+                finally:
+                    if session_stack is not None:
+                        session_stack.pop()
+        except BaseException as exc:
+            if exc is caller_error:
+                raise
             try:
-                yield
-            except (CacheCorruptionError, CacheError, sqlite3.DatabaseError):
+                # Only errors originating in store teardown establish a recovery
+                # boundary here. Generic CacheError (e.g. failed recovery cleanup)
+                # must still propagate rather than be retried or swallowed.
+                if not isinstance(exc, (CacheCorruptionError, sqlite3.DatabaseError)):
+                    raise
                 self._recover_corrupt_cache(active_store)
             finally:
-                if session_stack is not None:
-                    session_stack.pop()
+                if caller_error is not None:
+                    raise caller_error from exc
 
     def clear(self) -> None:
         """Purge all stored cache entries."""
         with self._lock:
             if not self.enabled or self._recovery_pending_store is not None:
                 return
-            self.store.clear()
+            self._active_store().clear()
 
     def get_stats(self) -> dict[str, Any]:
         """Return cache volume metrics."""
@@ -259,7 +277,7 @@ class CacheManager:
                     "db_size_bytes": 0,
                     "db_path": str(self._recovery_pending_store.db_path),
                 }
-            stats = self.store.get_stats()
+            stats = self._active_store().get_stats()
             stats["enabled"] = True
             return stats
 
@@ -270,5 +288,5 @@ class CacheManager:
                 return True
             if self._recovery_pending_store is not None:
                 return False
-            return self.store.verify()
+            return self._active_store().verify()
 

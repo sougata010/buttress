@@ -58,6 +58,7 @@ class CachedFileAnalysis:
                 is_dynamic=d.get("is_dynamic", False),
                 is_conditional=d.get("is_conditional", False),
                 raw_statement=d.get("raw_statement", ""),
+                dynamic_package=d.get("dynamic_package"),
             )
             statements.append(stmt)
         return statements

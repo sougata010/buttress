@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from buttress.application.context import ApplicationContext
 from buttress.configuration.discovery import find_config_file
@@ -21,6 +22,7 @@ from buttress.configuration.migration import (
 from buttress.configuration.precedence import resolve_project_configuration
 from buttress.configuration.schema import generate_json_schema
 from buttress.configuration.validator import validate_configuration_semantics
+from buttress.configuration.writer import update_pyproject_buttress_config
 from buttress.domain.exceptions import ConfigurationError
 
 console = Console()
@@ -141,13 +143,20 @@ def config_migrate(
             sys.exit(3)
 
     is_pyproject = output_file is not None and output_file.name == "pyproject.toml"
-    toml_output = render_to_toml_string(migrated_dict, wrap_tool_buttress=is_pyproject)
 
     if output_file:
-        output_file.parent.mkdir(parents=True, exist_ok=True)
-        output_file.write_text(toml_output, encoding="utf-8")
+        if is_pyproject:
+            try:
+                update_pyproject_buttress_config(output_file, migrated_dict)
+            except ConfigurationError as exc:
+                err_console.print(f"[bold red]Configuration Error:[/bold red] {escape(exc.message)}")
+                sys.exit(3)
+        else:
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+            toml_output = render_to_toml_string(migrated_dict, wrap_tool_buttress=False)
+            output_file.write_text(toml_output, encoding="utf-8")
         console.print(f"\n[bold green]✓ Migrated configuration saved to {output_file}[/bold green]\n")
     else:
-        click.echo(toml_output)
+        click.echo(render_to_toml_string(migrated_dict, wrap_tool_buttress=False))
 
 

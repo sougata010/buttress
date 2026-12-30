@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Generator, Optional
 
@@ -17,7 +17,7 @@ from buttress.infrastructure.cache.models import CachedFileAnalysis
 class SqliteCacheStore:
     """Robust SQLite persistent store for file AST metadata and graph snapshots."""
 
-    SCHEMA_VERSION = "2"
+    SCHEMA_VERSION = "3"  # Relative dynamic imports now preserve their explicit package.
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -344,25 +344,35 @@ class SqliteCacheStore:
             if owns_conn:
                 conn.close()
 
-    def get_graph(self, key: str) -> Optional[str]:
-        """Retrieve cached dependency graph JSON snapshot."""
+    @contextmanager
+    def _operation_connection(self) -> Generator[tuple[sqlite3.Connection, bool], None, None]:
+        """Borrow the current thread's session connection, or own a standalone one."""
+        conn = self._session_conn
+        if conn is not None:
+            yield conn, False
+            return
+
         self.initialize()
         conn = self._get_connection()
         try:
-            cur = conn.execute("SELECT graph_json FROM graph_cache WHERE key = ?;", (key,))
-            row = cur.fetchone()
-            return row["graph_json"] if row else None
-        except sqlite3.DatabaseError:
-            return None
+            yield conn, True
         finally:
             conn.close()
 
+    def get_graph(self, key: str) -> Optional[str]:
+        """Retrieve cached dependency graph JSON snapshot."""
+        with self._operation_connection() as (conn, _):
+            try:
+                cur = conn.execute("SELECT graph_json FROM graph_cache WHERE key = ?;", (key,))
+                row = cur.fetchone()
+                return row["graph_json"] if row else None
+            except sqlite3.DatabaseError:
+                return None
+
     def put_graph(self, key: str, graph_json: str, node_count: int, edge_count: int) -> None:
         """Store dependency graph JSON snapshot."""
-        self.initialize()
-        conn = self._get_connection()
-        try:
-            with conn:
+        with self._operation_connection() as (conn, owns_conn):
+            with conn if owns_conn else nullcontext():
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO graph_cache (key, graph_json, node_count, edge_count, created_at)
@@ -370,28 +380,23 @@ class SqliteCacheStore:
                     """,
                     (key, graph_json, node_count, edge_count, time.time()),
                 )
-        finally:
-            conn.close()
 
     def clear(self) -> None:
         """Purge all entries from the cache database."""
-        self.initialize()
-        if self._session_cache is not None:
-            self._session_cache.clear()
-        conn = self._get_connection()
-        try:
-            with conn:
+        with self._operation_connection() as (conn, owns_conn):
+            with conn if owns_conn else nullcontext():
                 conn.execute("DELETE FROM file_cache;")
                 conn.execute("DELETE FROM graph_cache;")
-            conn.execute("VACUUM;")
-        finally:
-            conn.close()
+            if self._session_cache is not None:
+                self._session_cache.clear()
+            # VACUUM cannot execute inside an active transaction. Leave commit,
+            # rollback, and connection lifetime to the enclosing session.
+            if owns_conn:
+                conn.execute("VACUUM;")
 
     def get_stats(self) -> dict[str, Any]:
         """Retrieve cache volume metrics."""
-        self.initialize()
-        conn = self._get_connection()
-        try:
+        with self._operation_connection() as (conn, _):
             cur_files = conn.execute("SELECT COUNT(*) as count FROM file_cache;").fetchone()
             cur_graphs = conn.execute("SELECT COUNT(*) as count FROM graph_cache;").fetchone()
             file_count = cur_files["count"] if cur_files else 0
@@ -405,21 +410,13 @@ class SqliteCacheStore:
                 "db_size_bytes": db_size,
                 "db_path": str(self.db_path),
             }
-        finally:
-            conn.close()
 
     def verify(self) -> bool:
         """Run SQLite integrity check."""
         try:
-            self.initialize()
-            conn = self._get_connection()
-            try:
+            with self._operation_connection() as (conn, _):
                 cur = conn.execute("PRAGMA quick_check;")
                 row = cur.fetchone()
                 return row is not None and row[0].lower() == "ok"
-            except sqlite3.DatabaseError:
-                return False
-            finally:
-                conn.close()
         except (CacheCorruptionError, sqlite3.DatabaseError):
             return False

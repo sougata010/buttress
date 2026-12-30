@@ -231,6 +231,12 @@
   align-items: start;
 }
 
+/* Violations: table and diagnostic panel */
+.split-workbench.violations-workbench {
+  grid-template-columns: minmax(0, 1fr) 340px;
+  min-width: 0;
+}
+
 .split-workbench-3 {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr) 260px;
@@ -247,8 +253,9 @@
 @media (max-width: 900px) {
   .bento-grid-2,
   .split-workbench,
-  .split-workbench-3 {
-    grid-template-columns: 1fr;
+  .split-workbench-3,
+  .split-workbench.violations-workbench {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

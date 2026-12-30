@@ -20,6 +20,7 @@ from buttress.domain.finding import Finding, Severity
 from buttress.domain.import_statement import ImportKind, ImportStatement
 from buttress.domain.module import Module, ModuleId, Project, SourceLocation
 from buttress.domain.suppression import SuppressionManager
+from buttress.infrastructure.cache.manager import CacheManager
 
 
 def _suppression_test_finding(
@@ -553,6 +554,46 @@ class TestImportResolver:
         assert resolved.target_module == "pkg.domain.model"
         assert resolved.imported_symbol == "Model"
 
+    @pytest.mark.parametrize(
+        ("source", "call", "expected"),
+        [
+            ("script", 'importlib.import_module(".helper", "mypkg")', "mypkg.helper"),
+            ("script", 'importlib.import_module(".helper", package="mypkg")', "mypkg.helper"),
+            ("caller.nested", 'import_module(name="..helper", package="mypkg.sub")', "mypkg.helper"),
+            ("caller.nested", 'importlib.import_module(".", "mypkg.sub")', "mypkg.sub"),
+            ("caller.nested", 'importlib.import_module("mypkg.helper", package=unknown)', "mypkg.helper"),
+            ("caller.nested", 'importlib.import_module(".helper", package=unknown)', "<dynamic>"),
+            ("caller.nested", 'importlib.import_module(".helper", package=__package__)', "<dynamic>"),
+            ("script", 'importlib.import_module(".helper")', "<dynamic>"),
+            ("script", 'importlib.import_module(".helper", None)', "<dynamic>"),
+            ("script", 'importlib.import_module(".helper", package="")', "<dynamic>"),
+            ("script", 'importlib.import_module(".helper", package="   ")', "<dynamic>"),
+            ("script", 'importlib.import_module(".helper", package="mypkg.")', "<dynamic>"),
+            ("script", 'importlib.import_module(".helper", package=".mypkg")', "<dynamic>"),
+        ],
+    )
+    def test_dynamic_import_package_resolution(self, source: str, call: str, expected: str) -> None:
+        project = Project(Path("."), (Path("."),), {
+            source: Module(ModuleId(source)),
+            "mypkg.helper": Module(ModuleId("mypkg.helper")),
+            "mypkg.sub": Module(ModuleId("mypkg.sub"), is_package=True),
+            "caller.helper": Module(ModuleId("caller.helper")),
+        })
+        statements, _ = extract_source_imports(call, Path("caller.py"), source)
+        resolved = ImportResolver(project).resolve(statements[0])
+        assert resolved.target_module == expected
+        assert resolved.source_module == source
+        assert resolved.is_dynamic
+
+    def test_dynamic_import_package_out_of_bounds(self) -> None:
+        source = "caller.deep.module"
+        project = Project(Path("."), (Path("."),), {source: Module(ModuleId(source))})
+        statements, _ = extract_source_imports(
+            'importlib.import_module("..helper", "mypkg")', Path("caller.py"), source
+        )
+        with pytest.raises(InvalidRelativeImportError):
+            ImportResolver(project).resolve(statements[0])
+
     def test_relative_import_out_of_bounds_raises_error(self) -> None:
         mod = Module(id=ModuleId("pkg.user"))
         project = Project(
@@ -625,6 +666,28 @@ def helper():
         loc_path = edge.sites[0].location.file_path
         assert not loc_path.is_absolute()
         assert loc_path.as_posix() == "src/demo/domain.py"
+
+    def test_dynamic_relative_imports_survive_cached_scan(self, tmp_path: Path) -> None:
+        src = tmp_path / "src"
+        pkg = src / "mypkg"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "helper.py").write_text("", encoding="utf-8")
+        (src / "caller.py").write_text(
+            'importlib.import_module(".helper", package="mypkg")\n'
+            'importlib.import_module(".helper", package=unknown)\n',
+            encoding="utf-8",
+        )
+        config = ButtressConfig(source_roots=["src"])
+        cache_dir = tmp_path / "cache"
+        for _ in range(2):
+            # A fresh manager exercises SQLite deserialization on the second scan.
+            result = ProjectScanner(cache_manager=CacheManager(cache_dir)).scan(tmp_path, config)
+            assert result.graph.has_edge("caller", "mypkg.helper")
+            assert {stmt.target_module for stmt in result.dynamic_imports} == {
+                "mypkg.helper", "<dynamic>",
+            }
+            assert not result.unresolved_imports
 
     def test_extractor_dynamic_import_with_keyword_arg(self, tmp_path: Path) -> None:
         code = """

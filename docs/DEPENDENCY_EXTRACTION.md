@@ -70,7 +70,7 @@ flowchart LR
 
 When `CacheManager` is enabled:
 
-- Cache entries are stored in `.buttress/cache/metadata.sqlite3` (`SCHEMA_VERSION = "2"`).
+- Cache entries are stored in `.buttress/cache/metadata.sqlite3` (`SCHEMA_VERSION = "3"`).
 - A file-cache lookup requires matching `file_path`, `source_module`, `relative_path`, and `content_hash`. The SQLite primary key is `(file_path, source_module, relative_path)`; a new write replaces that identity's prior content-hash entry. This isolates identical files scanned under different module or source-root contexts.
 - A schema-version mismatch recreates the per-file cache table. For database-level corruption, `CacheManager` coordinates session acquisition and recovery atomically under `CacheManager._lock` (`SqliteCacheStore.reserve_session()` reserves an outer session slot before entering `session()`): if no session holds a connection, it immediately unlinks `metadata.sqlite3` and its `-wal`, `-shm`, and `-journal` sidecars and resets the store; if one or more sessions are active (including concurrent threads), recovery is deferred, the active store is marked corrupted so unwinding sessions roll back, `clear()` becomes a safe no-op, `get_stats()` returns empty-cache metrics (`file_count = 0`, `graph_snapshot_count = 0`, `db_size_bytes = 0`, preserving `enabled` and `db_path`), and further cache operations fall back to uncached mode until the last active session closes its SQLite connection and physical cleanup runs. If file deletion still fails after all active sessions have closed, `CacheError` is raised rather than silently leaving a corrupt database behind; failed cache reads outside recovery continue to be treated as misses so scanning can proceed uncached.
 - Invalid cached JSON rows are treated as cache misses. The cache uses SQLite WAL mode; cache data is persisted in the database, while the cache remains rebuildable from source files.
@@ -83,6 +83,7 @@ When `CacheManager` is enabled:
 
 1. **Relative Imports (`_resolve_relative_import`):**
    - Counts leading dots in `statement.target_module` and computes the anchor from `source_module` and whether that module is a package (including `__init__.py` / `__init__.pyi` modules).
+   - Relative `importlib.import_module()` calls use their literal `package` argument as the anchor, not the caller. Missing or non-literal package arguments are recorded as unresolved dynamic sites.
    - If the relative-import level would escape past the top-level package boundary, `_resolve_relative_import()` raises `InvalidRelativeImportError`; it does not return an unresolved target for that case.
 2. **Absolute Imports (`_resolve_absolute_import`):**
    - Checks `is_project_module()` against discovered module names and their synthesized ancestor package names; it does not infer arbitrary undiscovered descendants.

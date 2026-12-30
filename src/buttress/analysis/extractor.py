@@ -178,13 +178,16 @@ class ImportExtractorVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         """Detect dynamic imports: importlib.import_module('foo') or __import__('foo')."""
         is_dynamic_import_call = False
+        is_import_module_call = False
         if isinstance(node.func, ast.Name) and node.func.id in ("import_module", "__import__"):
             is_dynamic_import_call = True
+            is_import_module_call = node.func.id == "import_module"
         elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
             if (node.func.value.id == "importlib" and node.func.attr == "import_module") or (
                 node.func.value.id == "builtins" and node.func.attr == "__import__"
             ):
                 is_dynamic_import_call = True
+                is_import_module_call = node.func.attr == "import_module"
 
         if is_dynamic_import_call:
             first_arg = None
@@ -208,12 +211,30 @@ class ImportExtractorVisitor(ast.NodeVisitor):
                 else:
                     target_name = "<dynamic>"
 
+                dynamic_package = None
+                if is_import_module_call and target_name.startswith("."):
+                    package_arg = (
+                        node.args[1] if len(node.args) > 1
+                        else next((kw.value for kw in node.keywords if kw.arg == "package"), None)
+                    )
+                    if (
+                        isinstance(package_arg, ast.Constant)
+                        and isinstance(package_arg.value, str)
+                        and all(part.isidentifier() for part in package_arg.value.split("."))
+                    ):
+                        dynamic_package = package_arg.value
+                    else:
+                        # A relative import_module call needs an explicit package;
+                        # never infer it from the caller when the value is unknown.
+                        target_name = "<dynamic>"
+
                 stmt = ImportStatement(
                     source_module=self.source_module,
                     target_module=target_name,
                     location=loc,
                     kind=ImportKind.DYNAMIC,
                     is_dynamic=True,
+                    dynamic_package=dynamic_package,
                     is_type_checking=self._type_checking_depth > 0,
                     is_conditional=self._conditional_depth > 0,
                     raw_statement=raw,

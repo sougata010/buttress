@@ -106,6 +106,96 @@ class TestSqliteCacheStore:
         assert stats_cleared["file_count"] == 0
 
 
+    def test_session_operations_use_the_active_connection(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = SqliteCacheStore(tmp_path / "metadata.sqlite3")
+        with store.session():
+            conn = store._session_conn
+            assert conn is not None
+
+            def _unexpected_connection() -> sqlite3.Connection:
+                pytest.fail("session operation opened a second SQLite connection")
+
+            monkeypatch.setattr(store, "_get_connection", _unexpected_connection)
+
+            store.put_file(CachedFileAnalysis(
+                file_path="a.py", content_hash="a1", mtime=1.0, size_bytes=10
+            ))
+            assert store.get_graph("snapshot") is None
+            store.put_graph("snapshot", '{"nodes":[]}', 0, 0)
+            assert store.get_graph("snapshot") == '{"nodes":[]}'
+            assert store.get_stats()["file_count"] == 1
+            assert store.get_stats()["graph_snapshot_count"] == 1
+            assert store.verify() is True
+            assert conn.in_transaction
+
+            with store.session():
+                assert store._session_conn is conn
+                store.clear()
+                assert store.get_file("a.py", "a1") is None
+                assert store.get_graph("snapshot") is None
+                assert store.get_stats()["file_count"] == 0
+                assert store.get_stats()["graph_snapshot_count"] == 0
+                store.put_graph("fresh", '{"nodes":["fresh"]}', 1, 0)
+            assert store._session_conn is conn
+            assert conn.in_transaction
+        monkeypatch.undo()
+
+        assert store.get_file("a.py", "a1") is None
+        assert store.get_graph("snapshot") is None
+        assert store.get_graph("fresh") == '{"nodes":["fresh"]}'
+
+    def test_session_clear_and_graph_writes_roll_back(self, tmp_path: Path) -> None:
+        store = SqliteCacheStore(tmp_path / "metadata.sqlite3")
+        store.put_file(CachedFileAnalysis(
+            file_path="old.py", content_hash="old", mtime=1.0, size_bytes=10
+        ))
+        store.put_graph("old", '{"nodes":["old"]}', 1, 0)
+        with pytest.raises(RuntimeError, match="abort session"):
+            with store.session():
+                store.put_file(CachedFileAnalysis(
+                    file_path="new.py", content_hash="new", mtime=1.0, size_bytes=10
+                ))
+                store.put_graph("new", '{"nodes":["new"]}', 1, 0)
+                store.clear()
+                assert store.get_file("old.py", "old") is None
+                assert store.get_stats()["graph_snapshot_count"] == 0
+                raise RuntimeError("abort session")
+
+        assert store.get_file("old.py", "old") is not None
+        assert store.get_file("new.py", "new") is None
+        assert store.get_graph("old") == '{"nodes":["old"]}'
+        assert store.get_graph("new") is None
+
+    def test_graph_session_connections_are_thread_local(self, tmp_path: Path) -> None:
+        store = SqliteCacheStore(tmp_path / "metadata.sqlite3")
+        store.put_graph("existing", '{"nodes":["old"]}', 1, 0)
+        errors: list[BaseException] = []
+        with store.session():
+            conn = store._session_conn
+            assert conn is not None
+            store.put_graph("existing", '{"nodes":["new"]}', 1, 0)
+
+            def _read_other_thread() -> None:
+                try:
+                    with store.session():
+                        assert store._session_conn is not conn
+                        assert store.get_graph("existing") == '{"nodes":["old"]}'
+                        assert store.verify() is True
+                except BaseException as exc:
+                    errors.append(exc)
+
+            worker = threading.Thread(target=_read_other_thread)
+            worker.start()
+            worker.join(timeout=5.0)
+            assert not worker.is_alive()
+            assert not errors
+            assert store._session_conn is conn
+            assert store.get_graph("existing") == '{"nodes":["new"]}'
+        assert store.get_graph("existing") == '{"nodes":["new"]}'
+
+
 class TestCacheManager:
     def test_cache_disabled_bypasses(self, tmp_path: Path) -> None:
         mgr = CacheManager(cache_dir=tmp_path, enabled=False)
@@ -354,13 +444,112 @@ class TestCacheCorruptionRecovery:
         assert mgr._store is None
         assert mgr.verify() is True
 
-        # Raising CacheCorruptionError directly inside manager.session() also recovers
-        def _raise_on_session_body() -> None:
-            with mgr.session():
-                raise sqlite3.DatabaseError("database disk image is malformed")
+    @pytest.mark.parametrize("exc", [
+        sqlite3.DatabaseError("unrelated caller database error"),
+        CacheError("unrelated caller cache error"),
+        CacheCorruptionError(cache_file="caller.sqlite3", reason="unrelated cache"),
+    ])
+    def test_caller_exceptions_propagate_without_cache_recovery(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+    ) -> None:
+        mgr = CacheManager(cache_dir=tmp_path, enabled=True)
+        mgr.put_cached_file(Path("saved.py"), "saved", 1.0, 10, [], [])
+        original_store = mgr.store
 
-        _raise_on_session_body()
-        assert not db_path.exists()
+        def _unexpected_recovery(*_args: object, **_kwargs: object) -> None:
+            pytest.fail("caller error must not trigger cache recovery")
+
+        monkeypatch.setattr(mgr, "_recover_corrupt_cache", _unexpected_recovery)
+        with pytest.raises(type(exc)) as caught:
+            with mgr.session():
+                mgr.put_cached_file(Path("pending.py"), "pending", 1.0, 10, [], [])
+                with mgr.session():
+                    raise exc
+        assert caught.value is exc
+        assert mgr.store is original_store
+        assert original_store.has_active_sessions is False
+        assert mgr._get_thread_session_stores() == []
+        assert mgr.get_cached_file(Path("saved.py"), "saved") is not None
+        assert mgr.get_cached_file(Path("pending.py"), "pending") is None
+
+    def test_manager_session_graph_and_clear_rollback(self, tmp_path: Path) -> None:
+        mgr = CacheManager(cache_dir=tmp_path, enabled=True)
+        mgr.put_cached_file(Path("saved.py"), "saved", 1.0, 10, [], [])
+        mgr.put_cached_graph("saved", '{"nodes":["saved"]}', 1, 0)
+        original_store = mgr.store
+        exc = CacheError("unrelated caller error")
+        with pytest.raises(CacheError) as caught:
+            with mgr.session():
+                mgr.put_cached_graph("pending", '{"nodes":["pending"]}', 1, 0)
+                assert mgr.get_cached_graph("pending") == '{"nodes":["pending"]}'
+                assert mgr.get_stats()["graph_snapshot_count"] == 2
+                assert mgr.verify() is True
+                mgr.clear()
+                assert mgr.get_stats()["graph_snapshot_count"] == 0
+                assert mgr.get_cached_file(Path("saved.py"), "saved") is None
+                raise exc
+
+        assert caught.value is exc
+        assert mgr.store is original_store
+        assert mgr.get_cached_file(Path("saved.py"), "saved") is not None
+        assert mgr.get_cached_graph("saved") == '{"nodes":["saved"]}'
+        assert mgr.get_cached_graph("pending") is None
+
+    def test_session_recovers_from_genuine_store_entry_corruption(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "metadata.sqlite3"
+        db_path.write_bytes(b"not a database")
+        mgr = CacheManager(cache_dir=tmp_path, enabled=True)
+        with mgr.session():
+            mgr.put_cached_file(Path("fresh.py"), "fresh", 1.0, 10, [], [])
+        assert mgr.get_cached_file(Path("fresh.py"), "fresh") is not None
+        assert mgr.verify() is True
+
+    def test_session_recovers_from_genuine_store_exit_corruption(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mgr = CacheManager(cache_dir=tmp_path, enabled=True)
+        mgr.put_cached_file(Path("cached.py"), "cached", 1.0, 10, [], [])
+        store = mgr.store
+        original_session = store.session
+
+        @contextmanager
+        def _broken_exit(*, reserved: bool = False) -> Generator[None, None, None]:
+            with original_session(reserved=reserved):
+                yield
+                raise sqlite3.DatabaseError("simulated cache transaction failure")
+
+        monkeypatch.setattr(store, "session", _broken_exit)
+        with mgr.session():
+            mgr.put_cached_file(Path("pending.py"), "pending", 1.0, 10, [], [])
+        assert store.has_active_sessions is False
+        assert not store.db_path.exists()
+        assert mgr._store is None
+        assert mgr.verify() is True
+
+    def test_session_caller_exception_survives_store_teardown_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mgr = CacheManager(cache_dir=tmp_path, enabled=True)
+        mgr.put_cached_file(Path("cached.py"), "cached", 1.0, 10, [], [])
+        store = mgr.store
+        original_session = store.session
+
+        @contextmanager
+        def _broken_exit(*, reserved: bool = False) -> Generator[None, None, None]:
+            try:
+                with original_session(reserved=reserved):
+                    yield
+            finally:
+                raise sqlite3.DatabaseError("simulated cache close failure")
+
+        monkeypatch.setattr(store, "session", _broken_exit)
+        caller_error = CacheError("caller failed")
+        with pytest.raises(CacheError) as caught:
+            with mgr.session():
+                raise caller_error
+        assert caught.value is caller_error
+        assert store.has_active_sessions is False
+        assert not store.db_path.exists()
         assert mgr.verify() is True
 
     def test_windows_real_handle_recovery_deletes_db_and_sidecars(self, tmp_path: Path) -> None:

@@ -623,3 +623,198 @@ class TestCliCommands:
         for key in ("direct_dependencies", "transitive_dependencies"):
             assert all(dep.startswith("pkg.") for dep in external_data[key])
 
+    def test_cli_init_preserves_existing_pyproject_tables(
+        self, cli_runner: CliRunner, tmp_path: Path
+    ) -> None:
+        (tmp_path / "src" / "mypkg").mkdir(parents=True)
+        (tmp_path / "src" / "mypkg" / "__init__.py").write_text("", encoding="utf-8")
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_text(
+            '[project]\nname = "keepme"\nversion = "0.1.0"\n\n'
+            '[tool.ruff]\nline-length = 100\n',
+            encoding="utf-8",
+        )
+
+        result = cli_runner.invoke(
+            cli,
+            [
+                "-r",
+                str(tmp_path),
+                "init",
+                "--config-path",
+                str(pyproject),
+                "--force",
+                "--non-interactive",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+
+        import sys
+
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:
+            import tomli as tomllib
+
+        raw = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        assert raw["project"] == {"name": "keepme", "version": "0.1.0"}
+        assert raw["tool"]["ruff"] == {"line-length": 100}
+        assert "buttress" in raw["tool"]
+        assert "source_roots" not in raw
+
+        from buttress.configuration.loader import load_config
+
+        loaded = load_config(pyproject)
+        assert loaded.source_roots == ["src"]
+
+    def test_cli_init_creates_new_pyproject_with_layered_template(
+        self, cli_runner: CliRunner, tmp_path: Path
+    ) -> None:
+        for pkg in ("alpha", "beta"):
+            (tmp_path / "src" / pkg).mkdir(parents=True)
+            (tmp_path / "src" / pkg / "__init__.py").write_text("", encoding="utf-8")
+        pyproject = tmp_path / "pyproject.toml"
+
+        result = cli_runner.invoke(
+            cli,
+            [
+                "-r",
+                str(tmp_path),
+                "init",
+                "--config-path",
+                str(pyproject),
+                "--non-interactive",
+                "--template",
+                "layered",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+
+        from buttress.configuration.loader import load_config
+
+        loaded = load_config(pyproject)
+        assert len(loaded.contracts) == 1
+        assert loaded.contracts[0]["type"] == "layers"
+
+    @pytest.mark.parametrize(
+        ("content", "expected_snippet"),
+        [
+            ('tool = "invalid"\n', "[tool]"),
+            ('[tool]\nbuttress = "invalid"\n', "[tool.buttress]"),
+            ('[project\nname = "broken"\n', "Failed to parse existing pyproject.toml"),
+        ],
+    )
+    def test_cli_init_rejects_invalid_pyproject_without_overwriting(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        content: str,
+        expected_snippet: str,
+    ) -> None:
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_bytes(content.encode("utf-8"))
+
+        result = cli_runner.invoke(
+            cli,
+            [
+                "-r",
+                str(tmp_path),
+                "init",
+                "--config-path",
+                str(pyproject),
+                "--force",
+                "--non-interactive",
+            ],
+        )
+        assert result.exit_code == 3
+        assert expected_snippet in result.output
+        assert pyproject.read_bytes() == content.encode("utf-8")
+
+    def test_cli_config_migrate_preserves_existing_pyproject_tables(
+        self, cli_runner: CliRunner, tmp_path: Path
+    ) -> None:
+        tach_file = tmp_path / "tach.toml"
+        tach_file.write_text('source_roots = ["src"]\n', encoding="utf-8")
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_text(
+            '[project]\nname = "keepme"\nversion = "0.1.0"\n\n'
+            '[tool.ruff]\nline-length = 100\n',
+            encoding="utf-8",
+        )
+
+        result = cli_runner.invoke(
+            cli,
+            ["config", "migrate", "--from-tach", str(tach_file), "-o", str(pyproject)],
+        )
+        assert result.exit_code == 0, result.output
+
+        import sys
+
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:
+            import tomli as tomllib
+
+        raw = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        assert raw["project"] == {"name": "keepme", "version": "0.1.0"}
+        assert raw["tool"]["ruff"] == {"line-length": 100}
+        assert raw["tool"]["buttress"]["source_roots"] == ["src"]
+
+        from buttress.configuration.loader import load_config
+
+        loaded = load_config(pyproject)
+        assert loaded.source_roots == ["src"]
+
+    @pytest.mark.parametrize(
+        ("content", "expected_snippet"),
+        [
+            ('tool = "invalid"\n', "[tool]"),
+            ('[tool]\nbuttress = "invalid"\n', "[tool.buttress]"),
+            ('[project\nname = "broken"\n', "Failed to parse existing pyproject.toml"),
+        ],
+    )
+    def test_cli_config_migrate_rejects_invalid_pyproject_without_overwriting(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        content: str,
+        expected_snippet: str,
+    ) -> None:
+        tach_file = tmp_path / "tach.toml"
+        tach_file.write_text('source_roots = ["src"]\n', encoding="utf-8")
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_bytes(content.encode("utf-8"))
+
+        result = cli_runner.invoke(
+            cli,
+            ["config", "migrate", "--from-tach", str(tach_file), "-o", str(pyproject)],
+        )
+        assert result.exit_code == 3
+        assert expected_snippet in result.output
+        assert pyproject.read_bytes() == content.encode("utf-8")
+
+    def test_cli_config_migrate_creates_new_pyproject_and_stdout(
+        self, cli_runner: CliRunner, tmp_path: Path
+    ) -> None:
+        tach_file = tmp_path / "tach.toml"
+        tach_file.write_text('source_roots = ["src"]\n', encoding="utf-8")
+
+        res_stdout = cli_runner.invoke(
+            cli,
+            ["config", "migrate", "--from-tach", str(tach_file)],
+        )
+        assert res_stdout.exit_code == 0, res_stdout.output
+        assert 'source_roots = [' in res_stdout.output
+
+        pyproject = tmp_path / "nested" / "pyproject.toml"
+        res_file = cli_runner.invoke(
+            cli,
+            ["config", "migrate", "--from-tach", str(tach_file), "-o", str(pyproject)],
+        )
+        assert res_file.exit_code == 0, res_file.output
+
+        from buttress.configuration.loader import load_config
+
+        loaded = load_config(pyproject)
+        assert loaded.source_roots == ["src"]
+

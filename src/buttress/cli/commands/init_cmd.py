@@ -7,12 +7,15 @@ from typing import Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from buttress.application.context import ApplicationContext
 from buttress.configuration.discovery import (
     discover_project_packages,
     discover_source_roots,
 )
+from buttress.configuration.writer import update_pyproject_buttress_config
+from buttress.domain.exceptions import ConfigurationError
 
 console = Console()
 err_console = Console(stderr=True)
@@ -132,9 +135,17 @@ def init_cmd(
             for pkg in packages
         ]
 
-    # Write configuration atomically
-    from buttress.utils.atomic_write import atomic_write_toml
-    atomic_write_toml(target_path, config_dict)
+    # Write configuration atomically, preserving existing tables in pyproject.toml
+    if target_path.name == "pyproject.toml":
+        try:
+            update_pyproject_buttress_config(target_path, config_dict)
+        except ConfigurationError as exc:
+            err_console.print(f"[bold red]Configuration Error:[/bold red] {escape(exc.message)}")
+            raise click.exceptions.Exit(3) from None
+    else:
+        from buttress.utils.atomic_write import atomic_write_toml
+
+        atomic_write_toml(target_path, config_dict)
 
     console.print(f"[bold green]✓ Successfully initialized Buttress configuration at {target_path}[/bold green]")
     console.print("Next steps:")

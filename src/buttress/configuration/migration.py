@@ -23,9 +23,41 @@ def _parse_ini_list(raw_val: str) -> list[str]:
     return items
 
 
+def _parse_layers(raw_val: str) -> tuple[list[str | list[str]], list[str]]:
+    """Parse an Import Linter ``layers`` block into Buttress layers and optional layers.
+
+    One line is one layer. ``a | b`` on a line is a sibling group, which Buttress stores
+    as a list inside the ordered layers. ``(app.opt)`` marks a layer as optional, which
+    Buttress keeps in ``optional_layers`` while the layer itself stays in the order.
+    """
+    layers: list[str | list[str]] = []
+    optional: list[str] = []
+    for line in raw_val.strip().splitlines():
+        cleaned = line.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        group: list[str] = []
+        for part in cleaned.split("|"):
+            name = part.strip()
+            if not name:
+                continue
+            if name.startswith("(") and name.endswith(")"):
+                name = name[1:-1].strip()
+                if name:
+                    optional.append(name)
+            if name:
+                group.append(name)
+        if not group:
+            continue
+        layers.append(group[0] if len(group) == 1 else group)
+    return layers, optional
+
+
 def migrate_import_linter_ini(ini_content: str) -> dict[str, Any]:
     """Convert Import Linter INI configuration into a canonical Buttress configuration dictionary."""
-    parser = configparser.ConfigParser()
+    # Import Linter allows a bare '%' in a contract name or value, and configparser's
+    # default interpolation rejects it, so interpolation is off for this file.
+    parser = configparser.ConfigParser(interpolation=None)
     parser.read_string(ini_content)
 
     buttress_config: dict[str, Any] = {
@@ -73,11 +105,24 @@ def migrate_import_linter_ini(ini_content: str) -> dict[str, Any]:
         # Contract-specific properties
         if contract_type == "layers":
             if "layers" in sec:
-                c_dict["layers"] = _parse_ini_list(sec["layers"])
+                layers, optional_layers = _parse_layers(sec["layers"])
+                c_dict["layers"] = layers
+                if optional_layers:
+                    c_dict["optional_layers"] = optional_layers
+            if "closed" in sec:
+                c_dict["closed"] = sec.getboolean("closed")
             if "containers" in sec:
                 c_dict["containers"] = _parse_ini_list(sec["containers"])
             if "optional_layers" in sec:
-                c_dict["optional_layers"] = _parse_ini_list(sec["optional_layers"])
+                merged_optional = list(
+                    dict.fromkeys(
+                        [
+                            *c_dict.get("optional_layers", []),
+                            *_parse_ini_list(sec["optional_layers"]),
+                        ]
+                    )
+                )
+                c_dict["optional_layers"] = merged_optional
             if "exhaustive" in sec:
                 c_dict["exhaustive"] = sec.getboolean("exhaustive")
             if "exhaustive_ignores" in sec:
@@ -99,6 +144,17 @@ def migrate_import_linter_ini(ini_content: str) -> dict[str, Any]:
             c_dict["type"] = "acyclic_siblings"
             if "parent_package" in sec:
                 c_dict["parent_package"] = sec.get("parent_package", "").strip()
+            elif "ancestors" in sec:
+                # Import Linter names the packages in ``ancestors``; Buttress holds one parent per
+                # contract, so a single ancestor maps straight across and the list is kept when
+                # there are several.
+                ancestors = _parse_ini_list(sec["ancestors"])
+                if ancestors:
+                    c_dict["parent_package"] = ancestors[0]
+                    if len(ancestors) > 1:
+                        c_dict["ancestors"] = ancestors
+            if "depth" in sec:
+                c_dict["max_depth"] = sec.getint("depth")
 
         buttress_config["contracts"].append(c_dict)
 

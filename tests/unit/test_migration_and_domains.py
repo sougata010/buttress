@@ -79,6 +79,108 @@ allow_indirect = True
     assert "project_packages" in toml_text
 
 
+def test_migrate_import_linter_ini_keeps_a_percent_in_a_contract_name() -> None:
+    """Import Linter allows a bare '%' in a value; configparser interpolation used to reject it."""
+    ini_content = """[importlinter]
+root_package = app
+
+[importlinter:contract:1]
+name = 50% rule
+type = forbidden
+source_modules = app.a
+forbidden_modules = app.b
+"""
+    migrated = migrate_import_linter_ini(ini_content)
+
+    assert len(migrated["contracts"]) == 1
+    assert migrated["contracts"][0]["name"] == "50% rule"
+    assert migrated["contracts"][0]["source_modules"] == ["app.a"]
+
+
+def test_migrate_import_linter_ini_translates_sibling_optional_and_closed_layers() -> None:
+    ini_content = """[importlinter]
+root_packages =
+    myapp
+
+[importlinter:contract:layers-rule]
+name = Tiers
+type = layers
+layers =
+    myapp.presentation | myapp.api
+    (myapp.application)
+    myapp.domain
+closed = True
+"""
+    migrated = migrate_import_linter_ini(ini_content)
+    layers_c = migrated["contracts"][0]
+
+    assert layers_c["layers"] == [
+        ["myapp.presentation", "myapp.api"],
+        "myapp.application",
+        "myapp.domain",
+    ]
+    assert layers_c["optional_layers"] == ["myapp.application"]
+    assert layers_c["closed"] is True
+
+
+def test_migrate_import_linter_ini_merges_parenthesized_and_explicit_optional_layers() -> None:
+    ini_content = """[importlinter]
+root_package = myapp
+
+[importlinter:contract:layers-rule]
+name = Tiers
+type = layers
+layers =
+    (myapp.web)
+    (myapp.opt)
+    myapp.domain
+optional_layers =
+    myapp.opt
+    myapp.extra
+"""
+    layers_c = migrate_import_linter_ini(ini_content)["contracts"][0]
+    assert layers_c["optional_layers"] == ["myapp.web", "myapp.opt", "myapp.extra"]
+
+
+def test_migrate_import_linter_ini_maps_acyclic_siblings_ancestors_and_depth() -> None:
+    ini_content = """[importlinter]
+root_packages =
+    myapp
+
+[importlinter:contract:acyclic]
+name = Siblings
+type = acyclic_siblings
+ancestors =
+    myapp
+depth = 2
+"""
+    migrated = migrate_import_linter_ini(ini_content)
+    contract = migrated["contracts"][0]
+
+    assert contract["type"] == "acyclic_siblings"
+    assert contract["parent_package"] == "myapp"
+    assert contract["max_depth"] == 2
+    assert "ancestors" not in contract
+
+
+def test_migrate_import_linter_ini_keeps_every_ancestor_when_there_are_several() -> None:
+    ini_content = """[importlinter]
+root_packages =
+    myapp
+
+[importlinter:contract:acyclic]
+name = Siblings
+type = acyclic_siblings
+ancestors =
+    myapp.api
+    myapp.core
+"""
+    contract = migrate_import_linter_ini(ini_content)["contracts"][0]
+
+    assert contract["parent_package"] == "myapp.api"
+    assert contract["ancestors"] == ["myapp.api", "myapp.core"]
+
+
 def test_migrate_tach_toml() -> None:
     tach_dict = {
         "source_roots": ["src", "libs"],

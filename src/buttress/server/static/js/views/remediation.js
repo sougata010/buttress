@@ -59,11 +59,17 @@ export async function renderRemediation(container, { isStale }) {
 
     <div id="rem-mode-fixes" style="display:flex; flex-direction:column; gap:16px;">
       <div class="panel" style="padding:10px 14px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
-        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0; max-width:100%;">
           <select id="sel-rem-scope" class="select select-sm" aria-label="Remediation scope">
             <option value="project">Scope: Entire Project</option>
             <option value="file">Scope: File</option>
             <option value="contract">Scope: Contract</option>
+          </select>
+          <select id="sel-rem-file" class="select select-sm mono" aria-label="Filter by file" style="max-width:100%; min-width:0;" hidden>
+            <option value="">Select file…</option>
+          </select>
+          <select id="sel-rem-contract" class="select select-sm" aria-label="Filter by contract" style="max-width:100%; min-width:0;" hidden>
+            <option value="">Select contract…</option>
           </select>
           <label style="display:inline-flex; align-items:center; gap:6px; font-size:12px; cursor:pointer;">
             <input id="chk-rem-include-stale" type="checkbox">
@@ -135,14 +141,149 @@ export async function renderRemediation(container, { isStale }) {
   let planSeq = 0;
   let syncSeq = 0;
   let historySeq = 0;
+  let fileOptSeq = 0;
+  let contractOptSeq = 0;
+  let includeStaleSeq = 0;
+  let fileCacheGeneration = 0;
+  let contractOptionsPromise = null;
+  const fileOptionsCache = new Map();
+  const fileOptionsInFlight = new Map();
 
   const scopeSelect = document.getElementById("sel-rem-scope");
+  const fileSelect = document.getElementById("sel-rem-file");
+  const contractSelect = document.getElementById("sel-rem-contract");
   const includeStaleCheck = document.getElementById("chk-rem-include-stale");
   const suggestionsList = document.getElementById("rem-suggestions-list");
   const diffContainer = document.getElementById("rem-diff-container");
   const impactSummary = document.getElementById("rem-impact-summary");
   const btnApplySingle = document.getElementById("btn-apply-single-fix");
   const btnFixAll = document.getElementById("btn-fix-all");
+
+  function extractPlanFiles(plan) {
+    const files = new Set();
+    for (const p of plan?.proposals || []) {
+      if (!p?.file_path) continue;
+      const posix = String(p.file_path).replace(/\\/g, "/").trim();
+      if (posix) files.add(posix);
+    }
+    return Array.from(files).sort();
+  }
+
+  function renderFileOptions(files) {
+    const previous = fileSelect.value;
+    const optionFiles = previous && !files.includes(previous) ? [...files, previous].sort() : files;
+    fileSelect.innerHTML =
+      `<option value="">Select file…</option>` +
+      optionFiles.map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join("");
+    fileSelect.value = previous || "";
+  }
+
+  function renderContractOptions(contracts) {
+    const names = [];
+    const seen = new Set();
+    for (const c of contracts || []) {
+      const name = typeof c?.name === "string" ? c.name.trim() : "";
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        names.push(name);
+      }
+    }
+    const previous = contractSelect.value;
+    if (previous && !seen.has(previous)) {
+      seen.add(previous);
+      names.push(previous);
+    }
+    contractSelect.innerHTML =
+      `<option value="">Select contract…</option>` +
+      names.map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join("");
+    contractSelect.value = previous || "";
+  }
+
+  function fetchProjectPlanForCache(includeStale) {
+    const gen = fileCacheGeneration;
+    const inFlight = fileOptionsInFlight.get(includeStale);
+    if (inFlight && inFlight.gen === gen) {
+      return inFlight.promise;
+    }
+    const promise = API.getRemediationPlan({
+      scope: "project",
+      include_stale: includeStale,
+    })
+      .then((plan) => {
+        if (gen === fileCacheGeneration) {
+          fileOptionsCache.set(includeStale, extractPlanFiles(plan));
+        }
+        return plan;
+      })
+      .finally(() => {
+        if (fileOptionsInFlight.get(includeStale)?.promise === promise) {
+          fileOptionsInFlight.delete(includeStale);
+        }
+      });
+    fileOptionsInFlight.set(includeStale, { gen, promise });
+    return promise;
+  }
+
+  async function ensureFileOptions(includeStale) {
+    const seq = ++fileOptSeq;
+    if (fileOptionsCache.has(includeStale)) {
+      renderFileOptions(fileOptionsCache.get(includeStale));
+      return;
+    }
+    try {
+      await fetchProjectPlanForCache(includeStale);
+      if (isStale() || seq !== fileOptSeq) return;
+      renderFileOptions(fileOptionsCache.get(includeStale) || []);
+    } catch (_err) {
+      if (!isStale() && seq === fileOptSeq) {
+        renderFileOptions([]);
+      }
+    }
+  }
+
+  async function ensureContractOptions() {
+    const seq = ++contractOptSeq;
+    try {
+      if (!contractOptionsPromise) {
+        contractOptionsPromise = store.ensureContracts().finally(() => {
+          contractOptionsPromise = null;
+        });
+      }
+      const res = await contractOptionsPromise;
+      if (isStale() || seq !== contractOptSeq) return;
+      renderContractOptions(res?.contracts || []);
+    } catch (_err) {
+      if (!isStale() && seq === contractOptSeq) {
+        renderContractOptions([]);
+      }
+    }
+  }
+
+  function syncScopeControls() {
+    const scope = scopeSelect.value;
+    fileSelect.hidden = scope !== "file";
+    contractSelect.hidden = scope !== "contract";
+    if (scope === "file") {
+      void ensureFileOptions(Boolean(includeStaleCheck?.checked));
+    } else if (scope === "contract") {
+      void ensureContractOptions();
+    }
+  }
+
+  function resetOptionsAfterMutation() {
+    fileCacheGeneration += 1;
+    store.invalidateCache();
+    fileOptionsCache.clear();
+    fileOptionsInFlight.clear();
+    clearPlanAndPreviewState({
+      statsText: "Refreshing proposals…",
+      impactText: "Refreshing proposals…",
+    });
+    if (scopeSelect.value === "file") {
+      return ensureFileOptions(Boolean(includeStaleCheck?.checked));
+    }
+    return Promise.resolve();
+  }
 
   async function selectProposal(findingId) {
     const seq = ++proposalSeq;
@@ -193,14 +334,69 @@ export async function renderRemediation(container, { isStale }) {
     `;
   }
 
+  function clearPlanAndPreviewState({
+    statsText = "Evaluating proposals…",
+    impactText = "Select a proposal to review impact.",
+  } = {}) {
+    currentPlan = null;
+    activeProposal = null;
+    ++proposalSeq;
+    document.getElementById("rem-plan-stats").textContent = statsText;
+    btnFixAll.textContent = "Apply All Safe (0)";
+    btnFixAll.disabled = true;
+    btnApplySingle.disabled = true;
+    diffContainer.innerHTML = renderDiffViewerHtml(null);
+    impactSummary.innerHTML = `<div class="text-muted">${escapeHtml(impactText)}</div>`;
+  }
+
+  function renderAwaitingFilterSelection(scope) {
+    const label = scope === "file" ? "file" : "contract";
+    const title = scope === "file" ? "Select a File" : "Select a Contract";
+    const desc =
+      scope === "file"
+        ? "Choose a file from the dropdown above to load remediation proposals for that file."
+        : "Choose a contract from the dropdown above to load remediation proposals for that contract.";
+    clearPlanAndPreviewState({
+      statsText: `Select a ${label} to evaluate proposals.`,
+      impactText: `Select a ${label} and proposal to review impact.`,
+    });
+    suggestionsList.innerHTML = emptyStateHtml(title, desc);
+  }
+
   async function loadPlan() {
     const seq = ++planSeq;
+    const scope = scopeSelect.value;
+    const includeStale = Boolean(includeStaleCheck?.checked);
+
+    if (scope === "file" && !fileSelect.value) {
+      renderAwaitingFilterSelection("file");
+      return;
+    }
+    if (scope === "contract" && !contractSelect.value) {
+      renderAwaitingFilterSelection("contract");
+      return;
+    }
+
+    const planParams = {
+      scope,
+      include_stale: includeStale,
+    };
+    if (scope === "file") {
+      planParams.file = fileSelect.value;
+    } else if (scope === "contract") {
+      planParams.contract = contractSelect.value;
+    }
+
+    clearPlanAndPreviewState({
+      statsText: "Evaluating proposals…",
+      impactText: "Loading proposals…",
+    });
     suggestionsList.innerHTML = `<div class="panel-body text-muted">Evaluating proposals…</div>`;
     try {
-      const nextPlan = await API.getRemediationPlan({
-        scope: scopeSelect.value,
-        include_stale: Boolean(includeStaleCheck?.checked),
-      });
+      const nextPlan =
+        scope === "project"
+          ? await fetchProjectPlanForCache(includeStale)
+          : await API.getRemediationPlan(planParams);
       if (isStale() || seq !== planSeq) return;
       currentPlan = nextPlan;
 
@@ -216,10 +412,22 @@ export async function renderRemediation(container, { isStale }) {
       btnFixAll.disabled = safeCount === 0;
 
       if (proposals.length === 0) {
-        suggestionsList.innerHTML = emptyStateHtml("Zero Active Proposals", "All contracts are clean or have no actionable violations.");
-        diffContainer.innerHTML = renderDiffViewerHtml(null);
-        impactSummary.innerHTML = `<div class="text-muted">No pending remediations.</div>`;
+        activeProposal = null;
+        ++proposalSeq;
+        btnFixAll.disabled = true;
         btnApplySingle.disabled = true;
+        diffContainer.innerHTML = renderDiffViewerHtml(null);
+        if (scope === "file" || scope === "contract") {
+          const targetDesc =
+            scope === "file"
+              ? "No remediation proposals matched the selected file."
+              : "No remediation proposals matched the selected contract.";
+          suggestionsList.innerHTML = emptyStateHtml("No proposals for this target", targetDesc);
+          impactSummary.innerHTML = `<div class="text-muted">No pending remediations for this target.</div>`;
+        } else {
+          suggestionsList.innerHTML = emptyStateHtml("Zero Active Proposals", "All contracts are clean or have no actionable violations.");
+          impactSummary.innerHTML = `<div class="text-muted">No pending remediations.</div>`;
+        }
         return;
       }
 
@@ -248,6 +456,10 @@ export async function renderRemediation(container, { isStale }) {
       await selectProposal(initialId);
     } catch (err) {
       if (!isStale() && seq === planSeq) {
+        clearPlanAndPreviewState({
+          statsText: "Failed to evaluate proposals.",
+          impactText: "Proposal evaluation failed.",
+        });
         suggestionsList.innerHTML = `<div class="panel-body text-err">${escapeHtml(err.message)}</div>`;
       }
     }
@@ -347,7 +559,7 @@ export async function renderRemediation(container, { isStale }) {
           if (!ok) return;
           try {
             const resUndo = await API.undoRemediation(txId);
-            store.invalidateCache();
+            await resetOptionsAfterMutation();
             showToast("Rollback complete", resUndo.verification?.message || `Restored ${txId}`, "pass");
             loadPlan();
             loadHistory();
@@ -371,7 +583,7 @@ export async function renderRemediation(container, { isStale }) {
     if (!ok) return;
     try {
       const res = await API.applyRemediation({ finding_id: activeProposal.finding_id });
-      store.invalidateCache();
+      await resetOptionsAfterMutation();
       showRemediationApplyToast(res, "Fix applied");
       await Promise.all([loadPlan(), loadHistory()]);
     } catch (err) {
@@ -380,6 +592,10 @@ export async function renderRemediation(container, { isStale }) {
   });
 
   btnFixAll.addEventListener("click", async () => {
+    const scope = scopeSelect.value;
+    if ((scope === "file" && !fileSelect.value) || (scope === "contract" && !contractSelect.value)) {
+      return;
+    }
     const safeProposals = (currentPlan?.proposals || []).filter(
       (p) => p.fixability === "automatic" && p.safety === "safe" && !p.blocked_reason
     );
@@ -392,13 +608,19 @@ export async function renderRemediation(container, { isStale }) {
     });
     if (!ok) return;
     try {
-      const res = await API.applyRemediation({
-        scope: scopeSelect.value,
+      const applyPayload = {
+        scope,
         include_stale: Boolean(includeStaleCheck?.checked),
         safe_only: true,
         selected_proposal_ids: safeProposals.map((p) => p.proposal_id),
-      });
-      store.invalidateCache();
+      };
+      if (scope === "file") {
+        applyPayload.file = fileSelect.value;
+      } else if (scope === "contract") {
+        applyPayload.contract = contractSelect.value;
+      }
+      const res = await API.applyRemediation(applyPayload);
+      await resetOptionsAfterMutation();
       showRemediationApplyToast(res, "Batch fix applied");
       await Promise.all([loadPlan(), loadHistory()]);
     } catch (err) {
@@ -423,8 +645,29 @@ export async function renderRemediation(container, { isStale }) {
     }
   });
 
-  scopeSelect.addEventListener("change", loadPlan);
-  includeStaleCheck?.addEventListener("change", loadPlan);
+  scopeSelect.addEventListener("change", () => {
+    syncScopeControls();
+    loadPlan();
+  });
+  fileSelect.addEventListener("change", loadPlan);
+  contractSelect.addEventListener("change", loadPlan);
+  includeStaleCheck?.addEventListener("change", async () => {
+    const staleSeq = ++includeStaleSeq;
+    const expectedScope = scopeSelect.value;
+    const expectedIncludeStale = Boolean(includeStaleCheck.checked);
+    if (expectedScope === "file") {
+      await ensureFileOptions(expectedIncludeStale);
+      if (
+        isStale() ||
+        staleSeq !== includeStaleSeq ||
+        scopeSelect.value !== expectedScope ||
+        Boolean(includeStaleCheck?.checked) !== expectedIncludeStale
+      ) {
+        return;
+      }
+    }
+    await loadPlan();
+  });
   document.getElementById("btn-refresh-history").addEventListener("click", loadHistory);
 
   container.querySelectorAll("[data-rem-mode]").forEach((btn) => {

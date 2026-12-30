@@ -8,6 +8,7 @@ import os
 import select
 import signal
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -230,6 +231,107 @@ def test_transaction_detects_stale_previews(temp_project: Path):
     mgr = TransactionManager(project_root=temp_project)
     with pytest.raises(StaleFileError, match="modified after preview generation"):
         mgr.apply_plan(plan)
+
+
+@pytest.mark.parametrize("stale_first", [True, False], ids=["stale-first", "stale-last"])
+@pytest.mark.parametrize("include_other_file", [False, True], ids=["one-file", "multiple-files"])
+def test_apply_plan_checks_every_selected_source_hash(
+    tmp_path: Path, stale_first: bool, include_other_file: bool
+) -> None:
+    source = tmp_path / "a.py"
+    original = b"a = 1\nb = 1\n"
+    source.write_bytes(original)
+    current_hash = TransactionManager.compute_file_hash(original.decode("utf-8"))
+    stale_hash = TransactionManager.compute_file_hash("older preview\n")
+    first = _make_file_edit_target_proposal(
+        tmp_path, "a.py", Path("a.py"), proposal_id="relative"
+    )
+    second = _make_file_edit_target_proposal(
+        tmp_path,
+        source.resolve(),
+        source.resolve(),
+        proposal_id="absolute",
+        start_line=2,
+        original_text="b = 1",
+        replacement="b = 2",
+    )
+    # Distinct path spellings target the same canonical file. Neither order
+    # may let a current preview conceal a stale one.
+    first = replace(first, source_hash_before=stale_hash if stale_first else current_hash)
+    second = replace(second, source_hash_before=current_hash if stale_first else stale_hash)
+    proposals = (first, second)
+    other = tmp_path / "other.py"
+    other.write_bytes(b"a = 1\n")
+    if include_other_file:
+        # This valid target precedes the stale target in the plan. It must not
+        # be changed or backed up when validation of the later file fails.
+        other_proposal = replace(
+            _make_file_edit_target_proposal(
+                tmp_path, "other.py", Path("other.py"), proposal_id="other"
+            ),
+            source_hash_before=TransactionManager.compute_file_hash("a = 1\n"),
+        )
+        proposals = (other_proposal, *proposals)
+    manager = TransactionManager(tmp_path)
+    plan = RemediationPlan("stale-hashes", 1.0, RemediationScope.PROJECT, proposals=proposals)
+
+    with pytest.raises(StaleFileError) as exc:
+        manager.apply_plan(plan)
+
+    assert exc.value.file_path == "a.py"
+    assert exc.value.expected_hash == stale_hash
+    assert exc.value.actual_hash == current_hash
+    assert source.read_bytes() == original
+    assert other.read_bytes() == b"a = 1\n"
+    assert not manager.history_file.exists()
+    assert not manager.backup_dir.exists()
+
+
+@pytest.mark.parametrize("missing_hash", [False, True], ids=["matching-hashes", "optional-hash"])
+def test_apply_plan_accepts_matching_selected_hashes(
+    tmp_path: Path, missing_hash: bool
+) -> None:
+    source = tmp_path / "a.py"
+    original = b"a = 1\nb = 1\nc = 1\n"
+    source.write_bytes(original)
+    first = _make_file_edit_target_proposal(
+        tmp_path, "a.py", Path("a.py"), proposal_id="first"
+    )
+    second = _make_file_edit_target_proposal(
+        tmp_path,
+        source.resolve(),
+        source.resolve(),
+        proposal_id="second",
+        start_line=2,
+        original_text="b = 1",
+        replacement="b = 2",
+    )
+    if missing_hash:
+        second = replace(second, source_hash_before="")
+    unselected = replace(
+        _make_file_edit_target_proposal(
+            tmp_path,
+            "a.py",
+            Path("a.py"),
+            proposal_id="unselected",
+            start_line=3,
+            original_text="c = 1",
+            replacement="c = 2",
+        ),
+        source_hash_before=TransactionManager.compute_file_hash("older preview\n"),
+    )
+    manager = TransactionManager(tmp_path)
+    plan = RemediationPlan(
+        "selected-hashes", 1.0, RemediationScope.PROJECT, proposals=(unselected, first, second)
+    )
+
+    record = manager.apply_plan(plan, selected_proposal_ids=["first", "second"])
+
+    assert source.read_bytes() == b"a = 2\nb = 2\nc = 1\n"
+    assert len(record.applied_proposals) == 2
+    assert (Path(record.backup_path) / "a.py.bak").read_bytes() == original
+    manager.rollback_transaction(record.tx_id)
+    assert source.read_bytes() == original
 
 
 def test_transaction_prevents_path_traversal(temp_project: Path):

@@ -183,6 +183,7 @@ class Project:
                 graph=scan_res.graph,
                 contracts=contracts,
                 suppressions=scan_res.suppressions,
+                treat_warnings_as_errors=self.config.treat_warnings_as_errors,
             )
 
     def sync(self, dry_run: bool = True) -> tuple[dict[str, list[str]], bool]:

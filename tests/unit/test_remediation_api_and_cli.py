@@ -145,6 +145,16 @@ def test_cli_fix_commands(repo_with_violation: Path):
     assert "Rollback successful" in res.output
 
 
+def test_cli_fix_list_all_applies(repo_with_violation: Path):
+    runner = CliRunner()
+    res = runner.invoke(cli, ["--root", str(repo_with_violation), "fix", "--list", "--all", "-y"])
+    assert res.exit_code == 0, f"STDOUT: {res.output}\nEXC: {res.exception}"
+    assert "Architectural Remediation Inventory" in res.output
+    assert "Transaction applied" in res.output
+    service_src = (repo_with_violation / "src" / "pkg" / "service.py").read_text(encoding="utf-8")
+    assert "forbidden_module" not in service_src
+
+
 def test_rest_api_remediations_return_422_on_strict_unresolved_import(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

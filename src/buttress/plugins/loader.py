@@ -143,8 +143,16 @@ class PluginLoader:
                 )
 
             module = importlib.util.module_from_spec(spec)
+            previous_module = sys.modules.get(module_name)
             sys.modules[module_name] = module
-            spec.loader.exec_module(module)
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                if previous_module is None:
+                    sys.modules.pop(module_name, None)
+                else:
+                    sys.modules[module_name] = previous_module
+                raise
             self._loaded_modules[source_key] = module
         except Exception as exc:
             if isinstance(exc, (PluginLoadError, SecurityTraversalError)):

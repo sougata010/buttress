@@ -835,12 +835,24 @@ def register_api_routes(router: Router, project: Project) -> None:
             except ValueError as exc:
                 return error_response(str(exc), status_code=400, code="BAD_REQUEST")
 
+            file_filter = body.get("file")
+            if file_filter is not None and (not isinstance(file_filter, str) or not file_filter.strip()):
+                return error_response("'file' must be a non-empty string.", status_code=400, code="BAD_REQUEST")
+            contract_filter = body.get("contract")
+            if contract_filter is not None and (not isinstance(contract_filter, str) or not contract_filter.strip()):
+                return error_response("'contract' must be a non-empty string.", status_code=400, code="BAD_REQUEST")
+
             if finding_id and not safe_only:
                 # Apply single finding remediation
                 record, verification = project.apply_remediations(finding_id=finding_id)
             else:
                 # Apply plan (Fix All or selected IDs)
-                plan = project.evaluate_remediations(scope=scope, include_stale_suppressions=include_stale)
+                plan = project.evaluate_remediations(
+                    scope=scope,
+                    file_filter=file_filter,
+                    contract_filter=contract_filter,
+                    include_stale_suppressions=include_stale,
+                )
                 if safe_only:
                     # Validate and apply the same plan, even for a single finding.
                     safe_ids = [

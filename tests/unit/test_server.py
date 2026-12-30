@@ -627,6 +627,59 @@ const renderInspector = new Function(
             kwargs = project.evaluate_remediations.call_args.kwargs
             assert kwargs["include_stale_suppressions"] is payload.get("include_stale", False)
 
+    @pytest.mark.parametrize(
+        ("payload", "expected_file", "expected_contract"),
+        [
+            ({"scope": "file", "file": "src/pkg/a.py", "safe_only": True}, "src/pkg/a.py", None),
+            ({"scope": "contract", "contract": "Core Layering", "safe_only": True}, None, "Core Layering"),
+            (
+                {"scope": "file", "file": "src/pkg/a.py", "contract": "Core Layering", "safe_only": False},
+                "src/pkg/a.py",
+                "Core Layering",
+            ),
+        ],
+    )
+    def test_remediation_apply_forwards_file_and_contract_filters(
+        self,
+        payload: dict[str, object],
+        expected_file: str | None,
+        expected_contract: str | None,
+    ) -> None:
+        project = Mock(spec=Project)
+        plan = project.evaluate_remediations.return_value
+        plan.safe_eligible_proposals = [Mock(proposal_id="safe", finding_id="f1")]
+        project.apply_remediations.return_value = (Mock(), Mock())
+        for result in project.apply_remediations.return_value:
+            result.to_dict.return_value = {}
+        router = Router()
+        register_api_routes(router, project)
+        response = router.dispatch(
+            Request("POST", "/api/v1/remediations/apply", {}, {}, json.dumps(payload).encode())
+        )
+        assert response is not None and response.status_code == 200
+        kwargs = project.evaluate_remediations.call_args.kwargs
+        assert kwargs["scope"] == payload["scope"]
+        assert kwargs["file_filter"] == expected_file
+        assert kwargs["contract_filter"] == expected_contract
+
+    @pytest.mark.parametrize("field", ["file", "contract"])
+    @pytest.mark.parametrize("value", ["", "   ", 123, ["a"], {}])
+    def test_remediation_apply_rejects_invalid_file_or_contract_filter(
+        self, field: str, value: object
+    ) -> None:
+        project = Mock(spec=Project)
+        router = Router()
+        register_api_routes(router, project)
+        response = router.dispatch(
+            Request("POST", "/api/v1/remediations/apply", {}, {}, json.dumps({field: value}).encode())
+        )
+        assert response is not None and response.status_code == 400
+        error = json.loads(response.body)["error"]
+        assert error["code"] == "BAD_REQUEST"
+        assert field in error["message"]
+        project.evaluate_remediations.assert_not_called()
+        project.apply_remediations.assert_not_called()
+
     @pytest.mark.parametrize("flag", [True, False])
     def test_check_accepts_boolean_baseline(self, flag: bool) -> None:
         project = Mock(spec=Project)

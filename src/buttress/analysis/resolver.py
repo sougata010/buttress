@@ -55,11 +55,13 @@ class ImportResolver:
             dots += 1
 
         remainder = raw_target[dots:]
-        source_parts = list(statement.source_module.split("."))
+        anchor = statement.dynamic_package or statement.source_module
+        source_parts = anchor.split(".")
 
         # If source is a file (e.g. pkg.sub.mod), 1 dot means pkg.sub (parent)
         # If source is a package (pkg.sub.__init__), 1 dot means pkg.sub (itself)
-        levels_to_pop = dots if not is_source_package else (dots - 1)
+        anchor_is_package = statement.dynamic_package is not None or is_source_package
+        levels_to_pop = dots - 1 if anchor_is_package else dots
 
         if levels_to_pop >= len(source_parts):
             raise InvalidRelativeImportError(
@@ -99,6 +101,7 @@ class ImportResolver:
             is_dynamic=statement.is_dynamic,
             is_conditional=statement.is_conditional,
             raw_statement=statement.raw_statement,
+            dynamic_package=statement.dynamic_package,
         )
 
     def _resolve_absolute_import(self, statement: ImportStatement) -> ImportStatement:
@@ -125,6 +128,7 @@ class ImportResolver:
             is_dynamic=statement.is_dynamic,
             is_conditional=statement.is_conditional,
             raw_statement=statement.raw_statement,
+            dynamic_package=statement.dynamic_package,
         )
 
     def is_project_module(self, module_name: str) -> bool:

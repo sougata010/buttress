@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Generator
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -1316,6 +1317,96 @@ unmatched_ignore_severity = "info"
             assert summary.inner_text().endswith("· 1 cycle")
             expect(details).to_contain_text("No Module Selected")
 
+    def test_violations_workbench_stacks_on_mobile_and_preserves_desktop(
+        self, audit_project: tuple[ButtressServer, str, Path], browser: Browser
+    ) -> None:
+        """Keep the violations table usable on mobile without changing desktop layout."""
+        _, url, _ = audit_project
+        findings = [
+            {
+                "id": f"mobile-finding-{i}",
+                "rule_name": f"Mobile Finding {i}",
+                "severity": "error",
+            }
+            for i in range(1, 14)
+        ]
+
+        def configure_routes(page) -> None:
+            page.route(
+                "**/api/v1/check",
+                lambda route: route.fulfill(json={"active_violations": findings}),
+            )
+            page.route(
+                "**/api/v1/violations/**",
+                lambda route: route.fulfill(json=findings[0]),
+            )
+
+        # At 390px, the table and diagnostic panel must stack vertically.
+        with browser.new_context(viewport={"width": 390, "height": 844}) as context:
+            page = context.new_page()
+            configure_routes(page)
+            page.goto(f"{url}#violations", wait_until="networkidle")
+
+            table_panel = page.locator(
+                ".violations-workbench > .panel"
+            ).first
+            detail_panel = page.locator(
+                'aside.panel[aria-label="Violation diagnostic details"]'
+            )
+
+            expect(table_panel).to_be_visible()
+            expect(page.locator("#vio-sev-filter")).to_be_visible()
+            expect(page.locator("#vio-status-filter")).to_be_visible()
+            expect(page.locator("#vio-rule-filter")).to_be_visible()
+            expect(page.locator("#vio-search-input")).to_be_visible()
+            expect(page.locator("#vio-pagination")).to_be_visible()
+            expect(detail_panel).to_be_visible()
+
+            table_box = table_panel.bounding_box()
+            detail_box = detail_panel.bounding_box()
+            assert table_box is not None and table_box["width"] > 0
+            assert detail_box is not None and detail_box["width"] > 0
+            assert detail_box["y"] >= table_box["y"] + table_box["height"] - 1, (
+                "Diagnostic Detail should be below the violations table on mobile"
+            )
+
+            scroll_width = page.evaluate("document.documentElement.scrollWidth")
+            inner_width = page.evaluate("window.innerWidth")
+            assert scroll_width <= inner_width + 1, (
+                f"Horizontal document overflow: {scroll_width}px > {inner_width}px"
+            )
+
+            # Thirteen findings exercise the 12-row page size and pagination.
+            expect(page.locator("#vio-table-wrap tbody tr")).to_have_count(12)
+            page.locator("#vio-next-page").click()
+            expect(page.locator("#vio-table-wrap tbody tr")).to_have_count(1)
+
+            # Search should remain usable on the narrow viewport.
+            page.fill("#vio-search-input", "Mobile Finding 13")
+            expect(page.locator("#vio-table-wrap tbody tr")).to_have_count(1)
+            expect(page.locator("#vio-table-wrap tbody")).to_contain_text(
+                "Mobile Finding 13"
+            )
+
+        # At desktop width, the diagnostic panel must remain beside the table.
+        with browser.new_context(viewport={"width": 1440, "height": 900}) as context:
+            page = context.new_page()
+            configure_routes(page)
+            page.goto(f"{url}#violations", wait_until="networkidle")
+
+            table_box = page.locator(
+                ".violations-workbench > .panel"
+            ).first.bounding_box()
+            detail_box = page.locator(
+                'aside.panel[aria-label="Violation diagnostic details"]'
+            ).bounding_box()
+
+            assert table_box is not None and table_box["width"] > 0
+            assert detail_box is not None and detail_box["width"] > 0
+            assert detail_box["x"] >= table_box["x"] + table_box["width"] - 1, (
+                "Diagnostic Detail should remain beside the table on desktop"
+            )
+
     def test_violation_severity_and_hidden_selection(
         self, audit_project: tuple[ButtressServer, str, Path], browser: Browser
     ) -> None:
@@ -1374,3 +1465,653 @@ unmatched_ignore_severity = "info"
             expect(page.locator("#impacted-mods-list .btn-imp-mod")).to_have_count(2)
             page.goto(f"{url}#overview")
             expect(page.locator("#ov-activity-body")).to_contain_text("Working Tree Blast Radius")
+
+    def test_remediation_scope_control_visibility_and_project_restore(
+        self, audit_project: tuple[ButtressServer, str, Path], browser: Browser
+    ) -> None:
+        """Verify file/contract dropdown visibility across scopes and project restoration."""
+        _, url, _ = audit_project
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        try:
+            page.goto(f"{url}#remediation", wait_until="networkidle")
+            scope_sel = page.locator("#sel-rem-scope")
+            file_sel = page.locator("#sel-rem-file")
+            contract_sel = page.locator("#sel-rem-contract")
+
+            expect(scope_sel).to_have_value("project")
+            expect(file_sel).to_be_hidden()
+            expect(contract_sel).to_be_hidden()
+            page.wait_for_selector("#rem-suggestions-list .item-list-btn", state="visible")
+
+            page.select_option("#sel-rem-scope", "file")
+            expect(file_sel).to_be_visible()
+            expect(file_sel).to_have_value("")
+            expect(contract_sel).to_be_hidden()
+
+            page.select_option("#sel-rem-scope", "contract")
+            expect(contract_sel).to_be_visible()
+            expect(contract_sel).to_have_value("")
+            expect(file_sel).to_be_hidden()
+
+            page.select_option("#sel-rem-scope", "project")
+            expect(file_sel).to_be_hidden()
+            expect(contract_sel).to_be_hidden()
+            page.wait_for_selector("#rem-suggestions-list .item-list-btn", state="visible")
+            assert console_errors == []
+            assert page_errors == []
+        finally:
+            context.close()
+
+    def test_remediation_empty_target_and_late_response_guards(
+        self, audit_project: tuple[ButtressServer, str, Path], browser: Browser
+    ) -> None:
+        """Verify empty file/contract targets block filtered fetches and reject late responses."""
+        _, url, _ = audit_project
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        plan_queries: list[dict[str, list[str]]] = []
+        held_routes: list[tuple[str, object]] = []
+        hold_next_file = False
+        fail_next_contract = False
+
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        def handle_plan(route) -> None:  # type: ignore[no-untyped-def]
+            nonlocal hold_next_file, fail_next_contract
+            qs = parse_qs(urlparse(route.request.url).query)
+            plan_queries.append(qs)
+            scope = qs.get("scope", [""])[0]
+            if scope == "file" and hold_next_file:
+                hold_next_file = False
+                held_routes.append(("file", route))
+                return
+            if scope == "contract" and fail_next_contract:
+                fail_next_contract = False
+                held_routes.append(("contract", route))
+                return
+            route.continue_()
+
+        page.route("**/api/v1/remediations/plan*", handle_plan)
+        try:
+            page.goto(f"{url}#remediation", wait_until="networkidle")
+            page.wait_for_selector("#rem-suggestions-list .item-list-btn", state="visible")
+
+            # Switching to file scope allows option-cache project fetch, never file= fetch.
+            before_file_idx = len(plan_queries)
+            page.select_option("#sel-rem-scope", "file")
+            page.wait_for_selector("#sel-rem-file option[value='src/ecommerce/domain.py']", state="attached")
+            file_entry_queries = plan_queries[before_file_idx:]
+            assert all("file" not in q and "contract" not in q for q in file_entry_queries)
+            assert all(q.get("scope") == ["project"] for q in file_entry_queries)
+            expect(page.locator("#sel-rem-file")).to_have_value("")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("Select a File")
+            expect(page.locator("#btn-fix-all")).to_be_disabled()
+            expect(page.locator("#btn-apply-single-fix")).to_be_disabled()
+            assert page.locator("#rem-diff-container .diff-line").count() == 0
+
+            # Trigger a file plan request, revert to empty target mid-flight, then deliver late response.
+            hold_next_file = True
+            page.select_option("#sel-rem-file", "src/ecommerce/domain.py")
+            while not any(kind == "file" for kind, _ in held_routes):
+                page.wait_for_timeout(10)
+            page.select_option("#sel-rem-file", "")
+            _, held_file_route = held_routes.pop(0)
+            held_file_route.continue_()  # type: ignore[attr-defined]
+            page.wait_for_timeout(150)
+
+            expect(page.locator("#sel-rem-file")).to_have_value("")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("Select a File")
+            expect(page.locator("#btn-fix-all")).to_be_disabled()
+            expect(page.locator("#btn-apply-single-fix")).to_be_disabled()
+
+            # Switching to contract scope must not issue contract= query.
+            before_contract_idx = len(plan_queries)
+            page.select_option("#sel-rem-scope", "contract")
+            page.wait_for_selector("#sel-rem-contract option[value='Core Layering']", state="attached")
+            contract_entry_queries = plan_queries[before_contract_idx:]
+            assert contract_entry_queries == []
+            expect(page.locator("#sel-rem-contract")).to_have_value("")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("Select a Contract")
+            expect(page.locator("#btn-fix-all")).to_be_disabled()
+            expect(page.locator("#btn-apply-single-fix")).to_be_disabled()
+            assert console_errors == []
+
+            # Trigger a contract request, revert to empty target mid-flight, then fail it late.
+            fail_next_contract = True
+            page.select_option("#sel-rem-contract", "Core Layering")
+            while not any(kind == "contract" for kind, _ in held_routes):
+                page.wait_for_timeout(10)
+            page.select_option("#sel-rem-contract", "")
+            _, held_contract_route = held_routes.pop(0)
+            held_contract_route.fulfill(  # type: ignore[attr-defined]
+                status=500,
+                content_type="application/json",
+                body=json.dumps({"error": {"code": "ERR", "message": "Late failure"}}),
+            )
+            page.wait_for_timeout(150)
+
+            expect(page.locator("#sel-rem-contract")).to_have_value("")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("Select a Contract")
+            expect(page.locator("#rem-suggestions-list")).not_to_contain_text("Late failure")
+            expect(page.locator("#btn-fix-all")).to_be_disabled()
+            expect(page.locator("#btn-apply-single-fix")).to_be_disabled()
+            unexpected_console = [msg for msg in console_errors if "status of 500" not in msg]
+            assert unexpected_console == []
+            assert page_errors == []
+        finally:
+            while held_routes:
+                _, leftover = held_routes.pop(0)
+                leftover.abort()  # type: ignore[attr-defined]
+            context.close()
+
+    def test_remediation_filtered_requests_and_stale_switch_guard(
+        self, audit_project: tuple[ButtressServer, str, Path], browser: Browser
+    ) -> None:
+        """Verify exact file/contract query parameters, filtered rendering, and stale-switch protection."""
+        _, url, _ = audit_project
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        plan_queries: list[dict[str, list[str]]] = []
+        contracts_calls = 0
+        held_file_routes: list[tuple[dict[str, object], object]] = []
+        hold_target_file: str | None = None
+
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        def make_proposal(fid: str, rule: str, file_path: str) -> dict[str, object]:
+            return {
+                "proposal_id": f"prop-{fid}",
+                "finding_id": fid,
+                "rule_name": rule,
+                "file_path": file_path,
+                "fixability": "automatic",
+                "safety": "safe",
+                "explanation": f"Fix {rule} in {file_path}",
+                "diff": {
+                    "added_lines": 1,
+                    "removed_lines": 1,
+                    "unified_diff": f"--- a/{file_path}\n+++ b/{file_path}\n@@ -1 +1 @@\n-old\n+new\n",
+                },
+            }
+
+        plans = {
+            ("project", None, None): {
+                "scope": "project",
+                "total_files": 2,
+                "eligible_proposals_count": 2,
+                "safe_eligible_proposals_count": 2,
+                "proposals": [
+                    make_proposal("f-domain", "FileDomainRule", "src/ecommerce/domain.py"),
+                    make_proposal("f-web", "FileWebRule", "src/ecommerce/web.py"),
+                ],
+            },
+            ("file", "src/ecommerce/domain.py", None): {
+                "scope": "file",
+                "total_files": 1,
+                "eligible_proposals_count": 1,
+                "safe_eligible_proposals_count": 1,
+                "proposals": [make_proposal("f-domain", "FileDomainRule", "src/ecommerce/domain.py")],
+            },
+            ("file", "src/ecommerce/web.py", None): {
+                "scope": "file",
+                "total_files": 1,
+                "eligible_proposals_count": 1,
+                "safe_eligible_proposals_count": 1,
+                "proposals": [make_proposal("f-web", "FileWebRule", "src/ecommerce/web.py")],
+            },
+            ("contract", None, "Core Layering"): {
+                "scope": "contract",
+                "total_files": 1,
+                "eligible_proposals_count": 1,
+                "safe_eligible_proposals_count": 1,
+                "proposals": [make_proposal("c-layers", "Core Layering", "src/ecommerce/web.py")],
+            },
+            ("contract", None, "No Direct External Web"): {
+                "scope": "contract",
+                "total_files": 1,
+                "eligible_proposals_count": 1,
+                "safe_eligible_proposals_count": 1,
+                "proposals": [
+                    make_proposal("c-ext", "No Direct External Web", "src/ecommerce/domain.py")
+                ],
+            },
+        }
+        previews = {
+            p["finding_id"]: p
+            for plan in plans.values()
+            for p in plan["proposals"]  # type: ignore[index]
+        }
+
+        def handle_plan(route) -> None:  # type: ignore[no-untyped-def]
+            nonlocal hold_target_file
+            qs = parse_qs(urlparse(route.request.url).query)
+            plan_queries.append(qs)
+            scope = qs.get("scope", [""])[0]
+            file_arg = qs.get("file", [None])[0]
+            contract_arg = qs.get("contract", [None])[0]
+            payload = plans[(scope, file_arg, contract_arg)]
+            if scope == "file" and file_arg == hold_target_file:
+                hold_target_file = None
+                held_file_routes.append((payload, route))
+                return
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+        def handle_preview(route) -> None:  # type: ignore[no-untyped-def]
+            fid = urlparse(route.request.url).path.rsplit("/", 1)[-1]
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(previews[fid]))
+
+        def handle_contracts(route) -> None:  # type: ignore[no-untyped-def]
+            nonlocal contracts_calls
+            contracts_calls += 1
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "contracts": [
+                            {"name": "Core Layering"},
+                            {"name": "No Direct External Web"},
+                        ]
+                    }
+                ),
+            )
+
+        page.route("**/api/v1/remediations/plan*", handle_plan)
+        page.route("**/api/v1/remediations/preview/*", handle_preview)
+        page.route("**/api/v1/contracts", handle_contracts)
+
+        try:
+            page.goto(f"{url}#remediation", wait_until="networkidle")
+            page.wait_for_selector("#rem-suggestions-list .item-list-btn", state="visible")
+
+            # Selecting a file sends exact file query param and renders matching proposal.
+            page.select_option("#sel-rem-scope", "file")
+            page.wait_for_selector("#sel-rem-file option[value='src/ecommerce/domain.py']", state="attached")
+            page.select_option("#sel-rem-file", "src/ecommerce/domain.py")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("FileDomainRule")
+            expect(page.locator("#rem-suggestions-list")).not_to_contain_text("FileWebRule")
+            assert plan_queries[-1]["scope"] == ["file"]
+            assert plan_queries[-1]["file"] == ["src/ecommerce/domain.py"]
+            assert "contract" not in plan_queries[-1]
+
+            # Switching rapidly while earlier file response is delayed must not overwrite newer filter.
+            hold_target_file = "src/ecommerce/domain.py"
+            page.select_option("#sel-rem-file", "src/ecommerce/domain.py")
+            while not held_file_routes:
+                page.wait_for_timeout(10)
+            page.select_option("#sel-rem-file", "src/ecommerce/web.py")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("FileWebRule")
+            stale_payload, stale_route = held_file_routes.pop(0)
+            stale_route.fulfill(  # type: ignore[attr-defined]
+                status=200,
+                content_type="application/json",
+                body=json.dumps(stale_payload),
+            )
+            page.wait_for_timeout(150)
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("FileWebRule")
+            expect(page.locator("#rem-suggestions-list")).not_to_contain_text("FileDomainRule")
+            expect(page.locator("#rem-impact-summary")).to_contain_text("FileWebRule")
+
+            # Selecting a contract sends exact contract query param and renders matching proposal.
+            page.select_option("#sel-rem-scope", "contract")
+            page.wait_for_selector("#sel-rem-contract option[value='Core Layering']", state="attached")
+            page.select_option("#sel-rem-contract", "Core Layering")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("Core Layering")
+            assert plan_queries[-1]["scope"] == ["contract"]
+            assert plan_queries[-1]["contract"] == ["Core Layering"]
+            assert "file" not in plan_queries[-1]
+
+            page.select_option("#sel-rem-contract", "No Direct External Web")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("No Direct External Web")
+            expect(page.locator("#rem-suggestions-list")).not_to_contain_text("Core Layering")
+            project_queries = [q for q in plan_queries if q.get("scope") == ["project"]]
+            assert len(project_queries) == 1
+            assert contracts_calls == 1
+            assert console_errors == []
+            assert page_errors == []
+        finally:
+            while held_file_routes:
+                _, leftover = held_file_routes.pop(0)
+                leftover.abort()  # type: ignore[attr-defined]
+            context.close()
+
+    def test_remediation_zero_proposal_targets_and_project_scope(
+        self, audit_project: tuple[ButtressServer, str, Path], browser: Browser
+    ) -> None:
+        """Verify zero-proposal messaging, cleared diff/details, and button state for each scope."""
+        _, url, _ = audit_project
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        project_calls = 0
+
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        initial_proposal = {
+            "proposal_id": "prop-initial",
+            "finding_id": "f-initial",
+            "rule_name": "InitialActiveRule",
+            "file_path": "src/ecommerce/domain.py",
+            "fixability": "automatic",
+            "safety": "safe",
+            "explanation": "Initial active rule explanation",
+            "diff": {
+                "added_lines": 1,
+                "removed_lines": 1,
+                "unified_diff": "--- a/src/ecommerce/domain.py\n+++ b/src/ecommerce/domain.py\n@@ -1 +1 @@\n-old\n+new\n",
+            },
+        }
+        empty_plan = {
+            "total_files": 0,
+            "eligible_proposals_count": 0,
+            "safe_eligible_proposals_count": 0,
+            "proposals": [],
+        }
+
+        def handle_plan(route) -> None:  # type: ignore[no-untyped-def]
+            nonlocal project_calls
+            qs = parse_qs(urlparse(route.request.url).query)
+            scope = qs.get("scope", [""])[0]
+            if scope == "project":
+                project_calls += 1
+                if project_calls == 1:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {
+                                "scope": "project",
+                                "total_files": 1,
+                                "eligible_proposals_count": 1,
+                                "safe_eligible_proposals_count": 1,
+                                "proposals": [initial_proposal],
+                            }
+                        ),
+                    )
+                    return
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"scope": "project", **empty_plan}),
+                )
+                return
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"scope": scope, **empty_plan}),
+            )
+
+        page.route("**/api/v1/remediations/plan*", handle_plan)
+        page.route(
+            "**/api/v1/remediations/preview/*",
+            lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(initial_proposal)),
+        )
+        page.route(
+            "**/api/v1/contracts",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"contracts": [{"name": "Core Layering"}]}),
+            ),
+        )
+
+        try:
+            page.goto(f"{url}#remediation", wait_until="networkidle")
+            page.wait_for_selector("#rem-suggestions-list .item-list-btn", state="visible")
+            assert page.locator("#rem-diff-container .diff-line").count() > 0
+            expect(page.locator("#btn-fix-all")).to_be_enabled()
+            expect(page.locator("#btn-apply-single-fix")).to_be_enabled()
+
+            # Zero proposals under file scope.
+            page.select_option("#sel-rem-scope", "file")
+            page.wait_for_selector("#sel-rem-file option[value='src/ecommerce/domain.py']", state="attached")
+            page.select_option("#sel-rem-file", "src/ecommerce/domain.py")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("No proposals for this target")
+            expect(page.locator("#rem-suggestions-list")).not_to_contain_text("All contracts are clean")
+            expect(page.locator("#rem-impact-summary")).not_to_contain_text("InitialActiveRule")
+            expect(page.locator("#btn-fix-all")).to_be_disabled()
+            expect(page.locator("#btn-apply-single-fix")).to_be_disabled()
+            assert page.locator("#rem-diff-container .diff-line").count() == 0
+
+            # Zero proposals under contract scope.
+            page.select_option("#sel-rem-scope", "contract")
+            page.wait_for_selector("#sel-rem-contract option[value='Core Layering']", state="attached")
+            page.select_option("#sel-rem-contract", "Core Layering")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("No proposals for this target")
+            expect(page.locator("#rem-suggestions-list")).not_to_contain_text("All contracts are clean")
+            expect(page.locator("#rem-impact-summary")).not_to_contain_text("InitialActiveRule")
+            expect(page.locator("#btn-fix-all")).to_be_disabled()
+            expect(page.locator("#btn-apply-single-fix")).to_be_disabled()
+            assert page.locator("#rem-diff-container .diff-line").count() == 0
+
+            # Project scope retains original zero-proposal copy after cache invalidation / fresh check.
+            page.click("#chk-rem-include-stale")
+            page.select_option("#sel-rem-scope", "project")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("Zero Active Proposals")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("All contracts are clean")
+            assert console_errors == []
+            assert page_errors == []
+        finally:
+            context.close()
+
+    def test_remediation_filters_responsive_at_320px(
+        self, audit_project: tuple[ButtressServer, str, Path], browser: Browser
+    ) -> None:
+        """Verify file and contract filter controls remain usable without overflow at 320px."""
+        _, url, _ = audit_project
+        context = browser.new_context(viewport={"width": 320, "height": 568})
+        page = context.new_page()
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        def assert_fits_without_overlap(control_selector: str) -> None:
+            metrics = page.evaluate(
+                """(sel) => {
+                    const scopeBox = document.getElementById('sel-rem-scope').getBoundingClientRect();
+                    const ctrlBox = document.querySelector(sel).getBoundingClientRect();
+                    const overlapX = Math.min(scopeBox.right, ctrlBox.right) - Math.max(scopeBox.left, ctrlBox.left);
+                    const overlapY = Math.min(scopeBox.bottom, ctrlBox.bottom) - Math.max(scopeBox.top, ctrlBox.top);
+                    return {
+                        docScrollWidth: document.documentElement.scrollWidth,
+                        bodyScrollWidth: document.body.scrollWidth,
+                        innerWidth: window.innerWidth,
+                        scopeBox: { x: scopeBox.x, right: scopeBox.right, y: scopeBox.y, bottom: scopeBox.bottom, width: scopeBox.width, height: scopeBox.height },
+                        ctrlBox: { x: ctrlBox.x, right: ctrlBox.right, y: ctrlBox.y, bottom: ctrlBox.bottom, width: ctrlBox.width, height: ctrlBox.height },
+                        overlaps: overlapX > 1 && overlapY > 1,
+                    };
+                }""",
+                control_selector,
+            )
+            assert metrics["docScrollWidth"] <= metrics["innerWidth"] + 1, f"Doc overflow: {metrics}"
+            assert metrics["bodyScrollWidth"] <= metrics["innerWidth"] + 1, f"Body overflow: {metrics}"
+            assert metrics["ctrlBox"]["width"] > 0 and metrics["ctrlBox"]["height"] > 0
+            assert metrics["ctrlBox"]["x"] >= 0 and metrics["ctrlBox"]["right"] <= metrics["innerWidth"] + 1
+            assert not metrics["overlaps"], f"Filter overlaps scope selector at 320px: {metrics}"
+
+        try:
+            page.goto(f"{url}#remediation", wait_until="networkidle")
+            page.wait_for_selector("#sel-rem-scope", state="visible")
+
+            page.select_option("#sel-rem-scope", "file")
+            page.wait_for_selector("#sel-rem-file option[value='src/ecommerce/domain.py']", state="attached")
+            expect(page.locator("#sel-rem-file")).to_be_visible()
+            expect(page.locator("#sel-rem-file")).to_be_enabled()
+            assert_fits_without_overlap("#sel-rem-file")
+            page.select_option("#sel-rem-file", "src/ecommerce/domain.py")
+            expect(page.locator("#sel-rem-file")).to_have_value("src/ecommerce/domain.py")
+
+            page.select_option("#sel-rem-scope", "contract")
+            page.wait_for_selector("#sel-rem-contract option[value='Core Layering']", state="attached")
+            expect(page.locator("#sel-rem-contract")).to_be_visible()
+            expect(page.locator("#sel-rem-contract")).to_be_enabled()
+            assert_fits_without_overlap("#sel-rem-contract")
+            page.select_option("#sel-rem-contract", "Core Layering")
+            expect(page.locator("#sel-rem-contract")).to_have_value("Core Layering")
+
+            assert console_errors == []
+            assert page_errors == []
+        finally:
+            context.close()
+
+    def test_remediation_apply_all_forwards_active_scope_filter(
+        self, audit_project: tuple[ButtressServer, str, Path], browser: Browser
+    ) -> None:
+        """Verify Apply All Safe forwards active file/contract filters to POST /api/v1/remediations/apply."""
+        _, url, _ = audit_project
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        apply_payloads: list[dict[str, object]] = []
+
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        def make_proposal(fid: str, rule: str, file_path: str) -> dict[str, object]:
+            return {
+                "proposal_id": f"prop-{fid}",
+                "finding_id": fid,
+                "rule_name": rule,
+                "file_path": file_path,
+                "fixability": "automatic",
+                "safety": "safe",
+                "explanation": f"Fix {rule}",
+                "diff": {
+                    "added_lines": 1,
+                    "removed_lines": 1,
+                    "unified_diff": f"--- a/{file_path}\n+++ b/{file_path}\n@@ -1 +1 @@\n-old\n+new\n",
+                },
+            }
+
+        plans = {
+            ("project", None, None): {
+                "scope": "project",
+                "total_files": 2,
+                "eligible_proposals_count": 2,
+                "safe_eligible_proposals_count": 2,
+                "proposals": [
+                    make_proposal("f-domain", "FileDomainRule", "src/ecommerce/domain.py"),
+                    make_proposal("f-web", "FileWebRule", "src/ecommerce/web.py"),
+                ],
+            },
+            ("file", "src/ecommerce/domain.py", None): {
+                "scope": "file",
+                "total_files": 1,
+                "eligible_proposals_count": 1,
+                "safe_eligible_proposals_count": 1,
+                "proposals": [make_proposal("f-domain", "FileDomainRule", "src/ecommerce/domain.py")],
+            },
+            ("contract", None, "Core Layering"): {
+                "scope": "contract",
+                "total_files": 1,
+                "eligible_proposals_count": 1,
+                "safe_eligible_proposals_count": 1,
+                "proposals": [make_proposal("c-layers", "Core Layering", "src/ecommerce/web.py")],
+            },
+        }
+        previews = {
+            p["finding_id"]: p
+            for plan in plans.values()
+            for p in plan["proposals"]  # type: ignore[index]
+        }
+
+        def handle_plan(route) -> None:  # type: ignore[no-untyped-def]
+            qs = parse_qs(urlparse(route.request.url).query)
+            scope = qs.get("scope", [""])[0]
+            file_arg = qs.get("file", [None])[0]
+            contract_arg = qs.get("contract", [None])[0]
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(plans[(scope, file_arg, contract_arg)]),
+            )
+
+        def handle_apply(route) -> None:  # type: ignore[no-untyped-def]
+            apply_payloads.append(json.loads(route.request.post_data or "{}"))
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "status": "applied",
+                        "transaction": {"tx_id": "tx-test"},
+                        "verification": {"passed": True, "message": "ok"},
+                    }
+                ),
+            )
+
+        page.route("**/api/v1/remediations/plan*", handle_plan)
+        page.route(
+            "**/api/v1/remediations/preview/*",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(previews[urlparse(route.request.url).path.rsplit("/", 1)[-1]]),
+            ),
+        )
+        page.route("**/api/v1/remediations/apply", handle_apply)
+        page.route(
+            "**/api/v1/contracts",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"contracts": [{"name": "Core Layering"}]}),
+            ),
+        )
+
+        try:
+            page.goto(f"{url}#remediation", wait_until="networkidle")
+            page.wait_for_selector("#rem-suggestions-list .item-list-btn", state="visible")
+
+            page.select_option("#sel-rem-scope", "file")
+            page.wait_for_selector("#sel-rem-file option[value='src/ecommerce/domain.py']", state="attached")
+            page.select_option("#sel-rem-file", "src/ecommerce/domain.py")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("FileDomainRule")
+            expect(page.locator("#btn-fix-all")).to_be_enabled()
+            page.click("#btn-fix-all")
+            with page.expect_response("**/api/v1/remediations/apply") as file_apply_resp:
+                page.click("#confirm-modal-accept")
+            assert file_apply_resp.value.status == 200
+            expect(page.locator("#toast-region .toast")).to_have_count(1)
+            expect(page.locator("#toast-region")).to_contain_text("Batch fix applied")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("FileDomainRule")
+            assert apply_payloads[-1]["scope"] == "file"
+            assert apply_payloads[-1]["file"] == "src/ecommerce/domain.py"
+            assert "contract" not in apply_payloads[-1]
+
+            with page.expect_response("**/api/v1/contracts") as contracts_resp:
+                page.select_option("#sel-rem-scope", "contract")
+            assert contracts_resp.value.status == 200
+            page.wait_for_selector("#sel-rem-contract option[value='Core Layering']", state="attached")
+            page.select_option("#sel-rem-contract", "Core Layering")
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("Core Layering")
+            expect(page.locator("#btn-fix-all")).to_be_enabled()
+            page.click("#btn-fix-all")
+            with page.expect_response("**/api/v1/remediations/apply") as contract_apply_resp:
+                page.click("#confirm-modal-accept")
+            assert contract_apply_resp.value.status == 200
+            expect(page.locator("#toast-region .toast")).to_have_count(2)
+            expect(page.locator("#rem-suggestions-list")).to_contain_text("Core Layering")
+            assert apply_payloads[-1]["scope"] == "contract"
+            assert apply_payloads[-1]["contract"] == "Core Layering"
+            assert "file" not in apply_payloads[-1]
+
+            assert console_errors == []
+            assert page_errors == []
+        finally:
+            context.close()

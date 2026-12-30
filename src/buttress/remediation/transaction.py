@@ -603,7 +603,7 @@ class TransactionManager:
 
         # Validate every target path upfront and group edits by canonical project-relative path
         edits_by_file: dict[str, list[FileEdit]] = {}
-        expected_hashes: dict[str, str] = {}
+        expected_hashes: dict[str, list[str]] = {}
         # Preserve caller-supplied absolute POSIX key when all proposals for a file use absolute paths
         # (e.g., CustomRemediationRule plugins), otherwise prefer the canonical project-relative key.
         record_keys: dict[str, str] = {}
@@ -631,12 +631,11 @@ class TransactionManager:
             elif norm_file not in record_keys:
                 record_keys[norm_file] = abs_p.as_posix()
             if p.source_hash_before:
-                expected_hashes[norm_file] = p.source_hash_before
+                expected_hashes.setdefault(norm_file, []).append(p.source_hash_before)
 
         tx_id = f"tx_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         resolved_backup_root = self.backup_dir.resolve()
         tx_backup_dir = (resolved_backup_root / tx_id).resolve()
-        tx_backup_dir.mkdir(parents=True, exist_ok=True)
 
         original_contents: dict[str, str] = {}
         original_bytes: dict[str, bytes] = {}
@@ -647,7 +646,7 @@ class TransactionManager:
 
         # 1. Verification and Backup Phase
         try:
-            for rel_path, edits in edits_by_file.items():
+            for rel_path in edits_by_file:
                 abs_path = self._resolve_safe_path(rel_path)
                 if not abs_path.is_file():
                     raise RemediationTransactionError(f"Target source file does not exist: {abs_path}", tx_id=tx_id)
@@ -657,24 +656,26 @@ class TransactionManager:
                 current_content = abs_path.read_text(encoding="utf-8")
                 current_hash = self.compute_file_hash(current_content)
 
-                # Stale preview check
-                if rel_path in expected_hashes:
-                    exp = expected_hashes[rel_path]
-                    if exp and exp != current_hash:
+                # Every selected preview must match this canonical file snapshot.
+                for exp in expected_hashes.get(rel_path, []):
+                    if exp != current_hash:
                         raise StaleFileError(rel_path, exp, current_hash)
 
                 original_contents[rel_path] = current_content
                 original_bytes[rel_path] = raw_bytes
                 original_hashes[rel_path] = current_hash
 
+            # Verify all selected files before creating transaction backups.
+            tx_backup_dir.mkdir(parents=True, exist_ok=True)
+            for rel_path, edits in edits_by_file.items():
                 # Save backup snapshot with mirrored path to prevent collisions (preserve exact bytes/line endings)
                 backup_file = self._get_backup_file_path(tx_backup_dir, rel_path)
                 backup_file.parent.mkdir(parents=True, exist_ok=True)
-                backup_file.write_bytes(raw_bytes)
+                backup_file.write_bytes(original_bytes[rel_path])
 
                 # Transform content in memory
                 try:
-                    mod_content = SourceCodeTransformer.apply_edits(current_content, edits)
+                    mod_content = SourceCodeTransformer.apply_edits(original_contents[rel_path], edits)
                     modified_contents[rel_path] = mod_content
                     new_hashes[rel_path] = self.compute_file_hash(mod_content)
                 except Exception as exc:

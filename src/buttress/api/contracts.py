@@ -80,6 +80,7 @@ def check_project(
         graph=scan_res.graph,
         contracts=contracts,
         suppressions=scan_res.suppressions,
+        treat_warnings_as_errors=cfg.treat_warnings_as_errors,
     )
 
     failing_severities = (

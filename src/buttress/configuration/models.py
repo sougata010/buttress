@@ -404,15 +404,24 @@ class ButtressConfig(BaseModel):
             normalized: list[dict[str, Any]] = []
             for c_type, entries in v.items():
                 if isinstance(entries, list):
-                    for entry in entries:
-                        if isinstance(entry, dict):
-                            item = dict(entry)
-                            item.setdefault("type", c_type)
-                            normalized.append(item)
+                    for index, entry in enumerate(entries):
+                        if not isinstance(entry, dict):
+                            raise ValueError(
+                                f"Contract group '{c_type}': entry at index {index} must be a table, "
+                                f"got {type(entry).__name__} ({entry!r})."
+                            )
+                        item = dict(entry)
+                        item.setdefault("type", c_type)
+                        normalized.append(item)
                 elif isinstance(entries, dict):
                     item = dict(entries)
                     item.setdefault("type", c_type)
                     normalized.append(item)
+                else:
+                    raise ValueError(
+                        f"Contract group '{c_type}' must be a table or array of tables, "
+                        f"got {type(entries).__name__} ({entries!r})."
+                    )
             return normalized
         return cast(list[dict[str, Any]], v)
     modules: list[ModuleConfig] = Field(

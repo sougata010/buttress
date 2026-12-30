@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,12 @@ if sys.version_info >= (3, 11):
 else:
     import tomli as tomllib
 
-from buttress.utils.atomic_write import atomic_write_bytes, locked_file_transaction
+from buttress.domain.exceptions import ConfigurationError
+from buttress.utils.atomic_write import (
+    atomic_write_bytes,
+    locked_file_transaction,
+    update_toml_transaction,
+)
 
 _HEADER_RE = re.compile(r"^\s*(\[\[?[^\]]+\]?\]?)\s*(?:#.*)?$")
 _KEY_ASSIGN_RE = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=\s*(.*)$")
@@ -292,3 +298,41 @@ def atomic_update_toml_preserving_comments(
 
         atomic_write_bytes(target, patched.encode("utf-8"), validate_func=_verify)
         return dict(parsed)
+
+
+def update_pyproject_buttress_config(
+    target_path: Path,
+    config_dict: Mapping[str, Any],
+    *,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Merge Buttress settings into [tool.buttress] inside pyproject.toml transactionally.
+
+    Preserves unrelated tables such as [project] and [tool.ruff], validates that [tool]
+    and [tool.buttress] are TOML tables, and raises ConfigurationError if the existing
+    file cannot be parsed safely.
+    """
+
+    def _modify(raw: dict[str, Any]) -> None:
+        tool_section = raw.setdefault("tool", {})
+        if not isinstance(tool_section, dict):
+            raise ConfigurationError(
+                f"[tool] in '{target_path}' must be a TOML table.",
+                resource=str(target_path),
+            )
+        buttress_section = tool_section.setdefault("buttress", {})
+        if not isinstance(buttress_section, dict):
+            raise ConfigurationError(
+                f"[tool.buttress] in '{target_path}' must be a TOML table.",
+                resource=str(target_path),
+            )
+        buttress_section.update(config_dict)
+
+    try:
+        return update_toml_transaction(target_path, _modify, timeout=timeout)
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise ConfigurationError(
+            f"Failed to parse existing pyproject.toml '{target_path}': {exc}",
+            resource=str(target_path),
+            remediation="Fix the TOML syntax or encoding error before writing Buttress settings.",
+        ) from exc

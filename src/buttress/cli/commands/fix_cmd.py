@@ -202,9 +202,8 @@ def fix_cmd(
             f"\n[bold]{len(plan.eligible_proposals)}[/bold] violation(s) automatically fixable across "
             f"[bold]{plan.total_files}[/bold] file(s)."
         )
-        if not preview and not apply:
+        if not preview and not apply and not all_mode:
             console.print("[dim]Use --preview to inspect diffs, or --apply / --all to execute repairs.[/dim]")
-        if not preview and not apply:
             sys.exit(0)
 
     # 5. Handle Preview Mode

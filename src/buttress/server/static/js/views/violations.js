@@ -33,7 +33,7 @@ export async function renderViolations(container, { isStale }) {
       </div>
     </div>
 
-    <div class="split-workbench" style="grid-template-columns: minmax(0, 1fr) 340px;">
+    <div class="split-workbench violations-workbench">
       <div class="panel">
         <div class="filter-toolbar">
           <div class="filter-group">

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from buttress.application.context import ApplicationContext
 from buttress.configuration.discovery import (
@@ -17,6 +18,7 @@ from buttress.configuration.precedence import resolve_project_configuration
 from buttress.configuration.schema import export_json_schema, generate_json_schema
 from buttress.configuration.validator import validate_configuration_semantics
 from buttress.domain.exceptions import (
+    ConfigurationError,
     ConflictingConfigurationError,
     MissingConfigurationError,
     UnknownContractTypeError,
@@ -284,6 +286,124 @@ class TestSemanticValidation:
         assert config.contracts[0]["type"] == "forbidden"
         assert config.contracts[1]["name"] == "LayersRule"
         assert config.contracts[1]["type"] == "layers"
+
+
+class TestContractNormalization:
+    """Tests for strict validation of grouped dictionary-style contract configurations."""
+
+    def test_valid_grouped_list_automatically_assigns_type(self) -> None:
+        config = ButtressConfig(
+            contracts={  # type: ignore[arg-type]
+                "layers": [
+                    {"name": "LayersRule", "layers": ["api", "service", "db"]}
+                ]
+            }
+        )
+        assert isinstance(config.contracts, list)
+        assert len(config.contracts) == 1
+        assert config.contracts[0]["name"] == "LayersRule"
+        assert config.contracts[0]["type"] == "layers"
+
+    def test_invalid_non_dict_list_entry_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="entry at index 0"):
+            ButtressConfig(
+                contracts={  # type: ignore[arg-type]
+                    "layers": ["invalid_entry"]
+                }
+            )
+
+    def test_invalid_integer_group_value_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="Contract group 'forbidden'"):
+            ButtressConfig(
+                contracts={  # type: ignore[arg-type]
+                    "forbidden": 123
+                }
+            )
+
+    def test_invalid_string_group_value_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="Contract group 'layers'"):
+            ButtressConfig(
+                contracts={  # type: ignore[arg-type]
+                    "layers": "not_a_table"
+                }
+            )
+
+    def test_invalid_boolean_group_value_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="Contract group 'independence'"):
+            ButtressConfig(
+                contracts={  # type: ignore[arg-type]
+                    "independence": True
+                }
+            )
+
+    def test_invalid_none_group_value_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="Contract group 'acyclic_siblings'"):
+            ButtressConfig(
+                contracts={  # type: ignore[arg-type]
+                    "acyclic_siblings": None
+                }
+            )
+
+    def test_mixed_valid_and_invalid_entries_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="entry at index 1"):
+            ButtressConfig(
+                contracts={  # type: ignore[arg-type]
+                    "layers": [
+                        {"name": "ValidRule", "layers": ["api", "db"]},
+                        "invalid_entry",
+                    ]
+                }
+            )
+
+    def test_valid_grouped_single_dictionary_normalization(self) -> None:
+        config = ButtressConfig(
+            contracts={  # type: ignore[arg-type]
+                "forbidden": {
+                    "name": "NoLegacy",
+                    "source_modules": ["app.api"],
+                    "forbidden_modules": ["app.legacy"],
+                }
+            }
+        )
+        assert isinstance(config.contracts, list)
+        assert len(config.contracts) == 1
+        assert config.contracts[0]["name"] == "NoLegacy"
+        assert config.contracts[0]["type"] == "forbidden"
+
+    def test_existing_list_style_configuration_unaffected(self) -> None:
+        config = ButtressConfig(
+            contracts=[
+                {"name": "RuleA", "type": "forbidden", "source_modules": ["a"], "forbidden_modules": ["b"]},
+                {"name": "RuleB", "type": "independence", "modules": ["x", "y"]},
+            ]
+        )
+        assert len(config.contracts) == 2
+        assert config.contracts[0]["type"] == "forbidden"
+        assert config.contracts[1]["type"] == "independence"
+
+    def test_explicit_contract_type_not_overwritten(self) -> None:
+        config = ButtressConfig(
+            contracts={  # type: ignore[arg-type]
+                "layers": [
+                    {"name": "LayersRule", "type": "custom", "layers": ["api", "db"]}
+                ]
+            }
+        )
+        assert config.contracts[0]["type"] == "custom"
+
+    def test_load_config_converts_validation_error_to_configuration_error(
+        self, tmp_path: Path
+    ) -> None:
+        cfg_file = tmp_path / "buttress.toml"
+        cfg_file.write_text(
+            """
+[contracts]
+forbidden = 123
+""",
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigurationError, match="Validation error"):
+            load_config(cfg_file)
 
 
 class TestJsonSchemaAndPrecedence:
